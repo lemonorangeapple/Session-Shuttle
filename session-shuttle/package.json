@@ -1,0 +1,33 @@
+{
+  "name": "session-shuttle-mcp",
+  "version": "0.2.0",
+  "description": "Local-first, zero-dependency, E2E-encrypted MCP server for shuttling AI coding agent sessions across devices",
+  "type": "module",
+  "bin": {
+    "session-shuttle-mcp": "src/server.mjs"
+  },
+  "scripts": {
+    "start": "node src/server.mjs",
+    "relay": "node src/relay.mjs",
+    "test": "node test/smoke.mjs"
+  },
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "files": [
+    "src/",
+    "README.md",
+    "SPEC.md"
+  ],
+  "keywords": [
+    "mcp",
+    "session",
+    "shuttle",
+    "opencode",
+    "claude-code",
+    "codex",
+    "dsh",
+    "e2ee"
+  ],
+  "license": "MIT"
+}
