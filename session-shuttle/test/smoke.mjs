@@ -11,18 +11,28 @@ import {
   fetchRelay,
   getBundleContext,
   getHistory,
+  listWorkspaces,
   manageOutbox,
   packSession,
   pairDevice,
   receiveBundle,
   sendRelay,
   serveBundle,
+  syncPull,
+  syncPush,
   unpackBundle,
+  unpackBundleWithWorkspace,
 } from '../src/core.mjs';
 import {
+  buildTarGzBuffer,
+  extractTarGzBuffer,
+} from '../src/archive.mjs';
+import {
   computeFingerprint,
+  decryptProjectFile,
   getPublicIdentity,
   manageContacts,
+  readShp1Header,
 } from '../src/crypto.mjs';
 import { createRelayServer } from '../src/relay.mjs';
 
@@ -95,6 +105,7 @@ async function testMcpStdioServer() {
   const listRes = await sendReq(2, 'tools/list', {});
   const names = listRes.result.tools.map((t) => t.name);
   for (const required of [
+    'shuttle_workspaces', 'shuttle_sync_push', 'shuttle_sync_pull',
     'shuttle_pack', 'shuttle_serve', 'shuttle_receive', 'shuttle_unpack',
     'shuttle_context', 'shuttle_identity', 'shuttle_list', 'shuttle_contacts', 'shuttle_pair',
     'shuttle_send_relay', 'shuttle_fetch_relay', 'shuttle_outbox', 'shuttle_history',
@@ -260,10 +271,10 @@ async function main() {
   assert.ok(!createdCode.pairing_code.includes('private_key'));
 
   setShuttleHome(homePairB);
-  // Negative: tampered offline pairing code must fail checksum
-  const lastChar = createdCode.pairing_code.slice(-1);
-  const flippedChar = lastChar === 'A' ? 'B' : 'A';
-  const tamperedCode = createdCode.pairing_code.slice(0, -1) + flippedChar;
+  // Negative: tampered offline pairing code must fail checksum (flip an interior char, not trailing base64url padding bits)
+  const midChar = createdCode.pairing_code[10];
+  const flippedChar = midChar === 'A' ? 'B' : 'A';
+  const tamperedCode = createdCode.pairing_code.slice(0, 10) + flippedChar + createdCode.pairing_code.slice(11);
   await assert.rejects(() => pairDevice({ action: 'accept', code: tamperedCode }), /配对码无效或已损坏/);
 
   // Accept valid offline code + mutual accept via reply_code
@@ -591,6 +602,408 @@ async function main() {
   assert.ok(!histText.includes('private_key'), 'History must never leak private key');
   const packOnly = getHistory({ direction: 'pack', agent: 'claude-code' });
   assert.ok(packOnly.entries.every((e) => e.direction === 'pack' && e.agent === 'claude-code'));
+
+  // --- Whole-project packaging & streaming transfer (archive + git-bundle + SHP1 + disk relay /blob) ---
+  const wsHomeA = path.join(tmpRoot, 'ws-home-a');
+  const wsHomeB = path.join(tmpRoot, 'ws-home-b');
+  const wsHomeC = path.join(tmpRoot, 'ws-home-c');
+  setShuttleHome(wsHomeA);
+  const wsIdA = getPublicIdentity();
+  setShuttleHome(wsHomeB);
+  const wsIdB = getPublicIdentity();
+  setShuttleHome(wsHomeC);
+  getPublicIdentity();
+  setShuttleHome(wsHomeA);
+  manageContacts({ action: 'add', name: 'phone', public_key: wsIdB.public_key, sign_public_key: wsIdB.sign_public_key });
+  setShuttleHome(wsHomeB);
+  manageContacts({ action: 'add', name: 'desktop', public_key: wsIdA.public_key, sign_public_key: wsIdA.sign_public_key });
+
+  // Build temp project with git history, uncommitted edit, untracked file, deep path (>100 chars), node_modules, dist, .env, .env.example
+  const wsProject = makeGitRepo(tmpRoot, 'ws-project');
+  fs.writeFileSync(path.join(wsProject, 'package.json'), JSON.stringify({ name: 'demo' }), 'utf8');
+  fs.writeFileSync(path.join(wsProject, '.env.example'), 'API_KEY=changeme\n', 'utf8');
+  fs.writeFileSync(path.join(wsProject, '.gitignore'), 'ignored.tmp\n', 'utf8');
+  fs.mkdirSync(path.join(wsProject, 'src'), { recursive: true });
+  fs.writeFileSync(path.join(wsProject, 'src', 'index.js'), 'console.log("hello-workspace-secret");\n', 'utf8');
+  const deepSub = path.join(wsProject, 'a'.repeat(30), 'b'.repeat(30), 'c'.repeat(30), 'd'.repeat(25));
+  fs.mkdirSync(deepSub, { recursive: true });
+  fs.writeFileSync(path.join(deepSub, 'deep.txt'), 'deep-ok\n', 'utf8');
+  runGit(['add', '.'], wsProject);
+  runGit(['commit', '-m', 'add project files'], wsProject);
+
+  // Add untracked/ignored/secret/dirty state
+  fs.writeFileSync(path.join(wsProject, 'app.txt'), 'line1\nline2-dirty-ws\n', 'utf8');
+  fs.writeFileSync(path.join(wsProject, 'untracked.txt'), 'keep-me\n', 'utf8');
+  fs.writeFileSync(path.join(wsProject, 'ignored.tmp'), 'skip-me\n', 'utf8');
+  fs.writeFileSync(path.join(wsProject, '.env'), 'TOP_SECRET=do_not_leak\n', 'utf8');
+  fs.mkdirSync(path.join(wsProject, 'node_modules', 'pkg'), { recursive: true });
+  fs.writeFileSync(path.join(wsProject, 'node_modules', 'pkg', 'index.js'), 'junk', 'utf8');
+  fs.mkdirSync(path.join(wsProject, 'dist'), { recursive: true });
+  fs.writeFileSync(path.join(wsProject, 'dist', 'bundle.js'), 'built', 'utf8');
+
+  // Negative: include_secrets without encryption must be rejected
+  setShuttleHome(wsHomeA);
+  await assert.rejects(
+    () => packSession({ agent: 'generic', session_file: openCodeFile, project_dir: wsProject, include_project: 'archive', include_secrets: true }),
+    /必须启用加密/
+  );
+
+  // 1) archive mode encrypted to contact (secrets blocked by default)
+  const packedArch = await packSession({
+    agent: 'generic',
+    session_file: openCodeFile,
+    project_dir: wsProject,
+    include_project: 'archive',
+    encrypt_to_contact: 'phone',
+  });
+  assert.equal(packedArch.workspace.mode, 'archive');
+  assert.equal(packedArch.workspace.encryption_mode, 'x25519');
+  assert.equal(packedArch.workspace.has_git, true);
+  assert.ok(packedArch.workspace.excluded_secrets.includes('.env'));
+  assert.ok(packedArch.workspace.dependency_hints.includes('npm install'));
+
+  // SHP1 binary blob on disk must be ciphertext
+  const blobPath = packedArch.workspace.encrypted_archive_path;
+  const rawBlobBuf = fs.readFileSync(blobPath);
+  assert.equal(rawBlobBuf.subarray(0, 4).toString('ascii'), 'SHP1');
+  assert.ok(!rawBlobBuf.includes(Buffer.from('hello-workspace-secret')));
+  assert.equal(readShp1Header(blobPath).header.mode, 'x25519');
+
+  // Negative: wrong key cannot decrypt SHP1
+  setShuttleHome(wsHomeC);
+  await assert.rejects(
+    () => decryptProjectFile({ inPath: blobPath, outPath: path.join(tmpRoot, 'bad-dec.tgz') }),
+    /解密失败/
+  );
+
+  // Negative: tampered SHP1 ciphertext rejected
+  const tamperedBlob = path.join(tmpRoot, 'tampered.project.shuttle.bin');
+  const modBuf = Buffer.from(rawBlobBuf);
+  modBuf[modBuf.length - 1] ^= 0xff;
+  fs.writeFileSync(tamperedBlob, modBuf);
+  setShuttleHome(wsHomeB);
+  await assert.rejects(
+    () => decryptProjectFile({ inPath: tamperedBlob, outPath: path.join(tmpRoot, 'bad-tag.tgz') }),
+    /解密失败/
+  );
+
+  // Local unpackBundleWithWorkspace extracts safely and preserves deep path + .git + .env.example while omitting .env/node_modules/dist/ignored.tmp
+  const extractArchDir = path.join(tmpRoot, 'extract-arch');
+  const unpackedArch = await unpackBundleWithWorkspace({
+    bundle_path: packedArch.bundle_path,
+    target_agent: 'generic',
+    extract_dir: extractArchDir,
+    apply: true,
+  });
+  assert.equal(unpackedArch.workspace_result.extracted, true);
+  assert.equal(unpackedArch.workspace_result.signature_status.trusted, true);
+  assert.ok(fs.existsSync(path.join(extractArchDir, 'src', 'index.js')));
+  assert.ok(fs.existsSync(path.join(extractArchDir, '.git')));
+  assert.ok(fs.existsSync(path.join(extractArchDir, '.env.example')));
+  assert.equal(fs.readFileSync(path.join(extractArchDir, 'a'.repeat(30), 'b'.repeat(30), 'c'.repeat(30), 'd'.repeat(25), 'deep.txt'), 'utf8'), 'deep-ok\n');
+  assert.ok(!fs.existsSync(path.join(extractArchDir, '.env')));
+  assert.ok(!fs.existsSync(path.join(extractArchDir, 'node_modules')));
+  assert.ok(!fs.existsSync(path.join(extractArchDir, 'dist')));
+  assert.ok(!fs.existsSync(path.join(extractArchDir, 'ignored.tmp')));
+
+  // Negative: non-empty extract dir rejected without overwrite
+  await assert.rejects(
+    () => unpackBundleWithWorkspace({ bundle_path: packedArch.bundle_path, target_agent: 'generic', extract_dir: extractArchDir, apply: true }),
+    /目标目录非空/
+  );
+
+  // include_secrets: true WITH encryption includes .env
+  setShuttleHome(wsHomeA);
+  const packedSec = await packSession({
+    agent: 'generic',
+    session_file: openCodeFile,
+    project_dir: wsProject,
+    include_project: 'archive',
+    include_secrets: true,
+    passphrase: 'ws-secret-pass',
+  });
+  assert.ok(packedSec.workspace.included_secrets.includes('.env'));
+  const extractSecDir = path.join(tmpRoot, 'extract-sec');
+  await unpackBundleWithWorkspace({
+    bundle_path: packedSec.bundle_path,
+    target_agent: 'generic',
+    extract_dir: extractSecDir,
+    passphrase: 'ws-secret-pass',
+    apply: true,
+  });
+  assert.ok(fs.existsSync(path.join(extractSecDir, '.env')));
+
+  // Negative: Tar Slip traversal and absolute paths rejected
+  const slipGz = buildTarGzBuffer([{ type: 'file', relPosix: '../evil.txt', buffer: Buffer.from('bad') }]);
+  assert.throws(() => extractTarGzBuffer(slipGz, path.join(tmpRoot, 'slip-out')), /路径穿越/);
+  const absGz = buildTarGzBuffer([{ type: 'file', relPosix: '/tmp/evil.txt', buffer: Buffer.from('bad') }]);
+  assert.throws(() => extractTarGzBuffer(absGz, path.join(tmpRoot, 'abs-out')), /绝对路径/);
+
+  // 2) LAN dual-stream serveBundle + receiveBundle (single URL auto-downloads companion workspace)
+  setShuttleHome(wsHomeA);
+  const servedWs = await serveBundle({ bundle_path: packedArch.bundle_path, port: 0, ttl_minutes: 5 });
+  assert.ok(servedWs.workspace_local_url);
+  setShuttleHome(wsHomeB);
+  const extractLanDir = path.join(tmpRoot, 'extract-lan');
+  const receivedWs = await receiveBundle({
+    url: servedWs.local_url,
+    target_agent: 'generic',
+    extract_dir: extractLanDir,
+    apply: true,
+  });
+  assert.ok(receivedWs.workspace_inbox_path && fs.existsSync(receivedWs.workspace_inbox_path));
+  assert.equal(receivedWs.workspace_result.extracted, true);
+  assert.ok(fs.existsSync(path.join(extractLanDir, 'src', 'index.js')));
+  // Replay fails
+  await assert.rejects(() => receiveBundle({ url: servedWs.local_url, target_agent: 'generic' }), /HTTP 410|HTTP 404|fetch/);
+
+  // 3) Disk-backed relay streaming /blob (plaintext rejected, 413 oversize rejected, one-time pickup deletes disk file)
+  const relayStoreDir = path.join(tmpRoot, 'relay-blobs');
+  const wsRelay = createRelayServer({
+    ttlSeconds: 60,
+    blobMaxBytes: packedArch.workspace.size_bytes + 4096,
+    storeDir: relayStoreDir,
+  });
+  await new Promise((resolve) => wsRelay.listen(0, '127.0.0.1', resolve));
+  const wsRelayUrl = `http://127.0.0.1:${wsRelay.address().port}`;
+
+  // Reject plaintext on POST /blob
+  const plainBlobRes = await fetch(`${wsRelayUrl}/blob`, { method: 'POST', body: Buffer.from('not-encrypted') });
+  assert.equal(plainBlobRes.status, 400);
+
+  // Reject oversize blob (413)
+  const tinyRelay = createRelayServer({ ttlSeconds: 60, blobMaxBytes: 32, storeDir: path.join(tmpRoot, 'tiny-blobs') });
+  await new Promise((resolve) => tinyRelay.listen(0, '127.0.0.1', resolve));
+  const overRes = await fetch(`http://127.0.0.1:${tinyRelay.address().port}/blob`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/octet-stream' },
+    body: rawBlobBuf,
+  });
+  assert.equal(overRes.status, 413);
+  tinyRelay.close();
+
+  // Upload session + encrypted SHP1 workspace via sendRelay
+  setShuttleHome(wsHomeA);
+  const sentWs = await sendRelay({ bundle_path: packedArch.bundle_path, relay_url: wsRelayUrl });
+  assert.equal(sentWs.sent, true);
+  assert.match(sentWs.workspace_code, /^[2-9A-Z]{8}$/);
+  const diskBlobFile = path.join(relayStoreDir, `${sentWs.workspace_code}.shp1`);
+  assert.ok(fs.existsSync(diskBlobFile), 'Encrypted blob should exist on disk before pickup');
+
+  // Fetch session + workspace via fetchRelay, verify extraction and disk deletion
+  setShuttleHome(wsHomeB);
+  const extractRelayDir = path.join(tmpRoot, 'extract-relay');
+  const fetchedWs = await fetchRelay({
+    code: sentWs.code,
+    workspace_code: sentWs.workspace_code,
+    relay_url: wsRelayUrl,
+    target_agent: 'generic',
+    extract_dir: extractRelayDir,
+    apply: true,
+  });
+  assert.equal(fetchedWs.workspace_result.extracted, true);
+  assert.ok(fs.existsSync(path.join(extractRelayDir, 'src', 'index.js')));
+  await new Promise((r) => setTimeout(r, 50));
+  assert.ok(!fs.existsSync(diskBlobFile), 'Blob file on relay disk must be deleted after pickup');
+  const againRes = await fetch(`${wsRelayUrl}/blob/${sentWs.workspace_code}`);
+  assert.equal(againRes.status, 404);
+  wsRelay.close();
+
+  // 4) git-bundle mode (preserves commit history + working diff + untracked files, skips secrets)
+  setShuttleHome(wsHomeA);
+  const packedGb = await packSession({
+    agent: 'generic',
+    session_file: openCodeFile,
+    project_dir: wsProject,
+    include_project: 'git-bundle',
+    encrypt_to_contact: 'phone',
+  });
+  assert.equal(packedGb.workspace.mode, 'git-bundle');
+  assert.ok(packedGb.workspace.excluded_secrets.includes('.env'));
+  setShuttleHome(wsHomeB);
+  const extractGbDir = path.join(tmpRoot, 'extract-gitbundle');
+  const unpackedGb = await unpackBundleWithWorkspace({
+    bundle_path: packedGb.bundle_path,
+    target_agent: 'generic',
+    extract_dir: extractGbDir,
+    apply: true,
+  });
+  assert.equal(unpackedGb.workspace_result.extracted, true);
+  assert.equal(unpackedGb.workspace_result.mode, 'git-bundle');
+  assert.ok(runGit(['log', '--oneline'], extractGbDir).includes('add project files'));
+  assert.equal(fs.readFileSync(path.join(extractGbDir, 'app.txt'), 'utf8').replace(/\r\n/g, '\n'), 'line1\nline2-dirty-ws\n');
+  assert.equal(fs.readFileSync(path.join(extractGbDir, 'untracked.txt'), 'utf8'), 'keep-me\n');
+  assert.ok(!fs.existsSync(path.join(extractGbDir, '.env')));
+
+  // --- Unified Workspace + Conversation Sync (shuttle_workspaces / shuttle_sync_push / shuttle_sync_pull) ---
+  const syncHomeA = path.join(tmpRoot, 'sync-home-a');
+  const syncHomeB = path.join(tmpRoot, 'sync-home-b');
+  const syncClaudeA = path.join(tmpRoot, 'sync-claude-a');
+  const syncClaudeB = path.join(tmpRoot, 'sync-claude-b');
+  const syncCodexB = path.join(tmpRoot, 'sync-codex-b');
+  const syncCodexA = path.join(tmpRoot, 'sync-codex-a');
+  const wsAlpha = makeGitRepo(tmpRoot, 'ws-alpha');
+  const wsBeta = makeGitRepo(tmpRoot, 'ws-beta');
+  const wsUnbound = makeGitRepo(tmpRoot, 'ws-unbound');
+  fs.writeFileSync(path.join(wsAlpha, 'alpha.txt'), 'alpha-code\n', 'utf8');
+  fs.writeFileSync(path.join(wsBeta, 'beta.txt'), 'beta-code\n', 'utf8');
+
+  // Seed Claude Code sessions for BOTH wsAlpha (older) and wsBeta (newer) to prove workspace matching picks alpha's session!
+  const alphaClaudeDir = path.join(syncClaudeA, 'projects', 'alpha');
+  const betaClaudeDir = path.join(syncClaudeA, 'projects', 'beta');
+  fs.mkdirSync(alphaClaudeDir, { recursive: true });
+  fs.mkdirSync(betaClaudeDir, { recursive: true });
+  const alphaFile = path.join(alphaClaudeDir, 'ses_alpha_1.jsonl');
+  const betaFile = path.join(betaClaudeDir, 'ses_beta_1.jsonl');
+  fs.writeFileSync(
+    alphaFile,
+    JSON.stringify({ type: 'user', sessionId: 'ses_alpha_1', cwd: wsAlpha, message: { role: 'user', content: `Fix bug in ${path.join(wsAlpha, 'alpha.txt')}` } }) + '\n' +
+    JSON.stringify({ type: 'assistant', sessionId: 'ses_alpha_1', cwd: wsAlpha, message: { role: 'assistant', content: 'Inspecting alpha.txt' } }) + '\n',
+    'utf8'
+  );
+  const oldTime = new Date(Date.now() - 60_000);
+  fs.utimesSync(alphaFile, oldTime, oldTime);
+  fs.writeFileSync(
+    betaFile,
+    JSON.stringify({ type: 'user', sessionId: 'ses_beta_1', cwd: wsBeta, message: { role: 'user', content: 'Unrelated beta task' } }) + '\n',
+    'utf8'
+  );
+
+  process.env.CLAUDE_HOME = syncClaudeA;
+  process.env.CODEX_HOME = syncCodexA;
+  delete process.env.OPENCODE_DB_PATH;
+  setShuttleHome(syncHomeA);
+  const sIdA = getPublicIdentity();
+  setShuttleHome(syncHomeB);
+  const sIdB = getPublicIdentity();
+  setShuttleHome(syncHomeA);
+  manageContacts({ action: 'add', name: 'mobile', public_key: sIdB.public_key, sign_public_key: sIdB.sign_public_key });
+  setShuttleHome(syncHomeB);
+  manageContacts({ action: 'add', name: 'pc', public_key: sIdA.public_key, sign_public_key: sIdA.sign_public_key });
+
+  // 1) listWorkspaces groups sessions by project_dir with metadata + git branch
+  setShuttleHome(syncHomeA);
+  const wsList = await listWorkspaces({ agent: 'all' });
+  const foundAlpha = wsList.workspaces.find((w) => w.project_dir && path.resolve(w.project_dir) === path.resolve(wsAlpha));
+  assert.ok(foundAlpha, 'listWorkspaces must include wsAlpha');
+  assert.equal(foundAlpha.is_git_repo, true);
+  assert.ok(foundAlpha.sessions[0].title.includes('Fix bug'));
+  assert.equal(foundAlpha.sessions[0].message_count, 2);
+
+  // Negative: syncPush rejects workspace with no matching session instead of leaking wsBeta's session
+  await assert.rejects(
+    () => syncPush({ project_dir: wsUnbound, transport: 'local', encrypt_to_contact: 'mobile' }),
+    /未在任何 Agent 中找到/
+  );
+
+  // 2) Same-agent full workspace+session sync via LAN (auto-selects wsAlpha's older session, auto-rewrites cwd without config.json path_map)
+  const pushedLan = await syncPush({
+    project_dir: wsAlpha,
+    transport: 'lan',
+    include_project: 'archive',
+    encrypt_to_contact: 'mobile',
+    note: 'continue alpha on phone',
+  });
+  assert.equal(pushedLan.selected_agent, 'claude-code');
+  assert.equal(pushedLan.selected_session_id, 'ses_alpha_1');
+  assert.ok(pushedLan.workspace_local_url);
+
+  setShuttleHome(syncHomeB);
+  process.env.CLAUDE_HOME = syncClaudeB;
+  const targetAlpha = path.join(tmpRoot, 'synced-alpha');
+  const pulledLan = await syncPull({
+    url: pushedLan.local_url,
+    target_dir: targetAlpha,
+  });
+  assert.equal(pulledLan.source_agent, 'claude-code');
+  assert.equal(pulledLan.target_agent, 'claude-code');
+  assert.equal(pulledLan.workspace_result.extracted, true);
+  assert.ok(fs.existsSync(path.join(targetAlpha, 'alpha.txt')));
+  assert.equal(pulledLan.import_result.imported, true);
+  assert.equal(pulledLan.import_result.mode, 'native');
+  assert.equal(pulledLan.import_result.resume_cwd, path.resolve(targetAlpha));
+  assert.ok(pulledLan.import_result.written_path.startsWith(path.join(syncClaudeB, 'projects')));
+  const importedClaudeLines = fs.readFileSync(pulledLan.import_result.written_path, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+  assert.equal(importedClaudeLines[0].cwd, path.resolve(targetAlpha));
+  assert.ok(pulledLan.transcript_markdown.includes(path.resolve(targetAlpha)));
+
+  // 3) Cross-agent workspace+session sync via disk relay: claude-code -> codex (converted_native)
+  const syncRelayDir = path.join(tmpRoot, 'sync-relay-blobs');
+  const syncRelay = createRelayServer({ ttlSeconds: 60, storeDir: syncRelayDir });
+  await new Promise((resolve) => syncRelay.listen(0, '127.0.0.1', resolve));
+  const syncRelayUrl = `http://127.0.0.1:${syncRelay.address().port}`;
+
+  setShuttleHome(syncHomeA);
+  process.env.CLAUDE_HOME = syncClaudeA;
+  const pushedRelay = await syncPush({
+    project_dir: wsAlpha,
+    transport: 'relay',
+    relay_url: syncRelayUrl,
+    include_project: 'archive',
+    encrypt_to_contact: 'mobile',
+    note: 'switch to codex',
+  });
+  assert.equal(pushedRelay.sent, true);
+  assert.ok(pushedRelay.code && pushedRelay.workspace_code);
+
+  setShuttleHome(syncHomeB);
+  process.env.CODEX_HOME = syncCodexB;
+  const targetCodex = path.join(tmpRoot, 'synced-codex');
+  const pulledCodex = await syncPull({
+    code: pushedRelay.code,
+    workspace_code: pushedRelay.workspace_code,
+    relay_url: syncRelayUrl,
+    target_dir: targetCodex,
+    target_agent: 'codex',
+  });
+  assert.equal(pulledCodex.workspace_result.extracted, true);
+  assert.equal(pulledCodex.import_result.imported, true);
+  assert.equal(pulledCodex.import_result.mode, 'converted_native');
+  const codexLines = fs.readFileSync(pulledCodex.import_result.written_path, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+  assert.equal(codexLines[0].type, 'session_meta');
+  assert.equal(codexLines[0].payload.cwd, path.resolve(targetCodex));
+  assert.equal(codexLines[1].type, 'response_item');
+  assert.ok(codexLines[1].payload.content[0].text.includes('switch to codex'));
+
+  // 4) Cross-agent OpenCode JSON -> Claude Code (converted_native)
+  setShuttleHome(syncHomeA);
+  const localOcPush = await syncPush({
+    project_dir: wsAlpha,
+    agent: 'opencode',
+    session_file: openCodeFile,
+    transport: 'local',
+    include_project: 'archive',
+    encrypt_to_contact: 'mobile',
+  });
+  setShuttleHome(syncHomeB);
+  process.env.CLAUDE_HOME = syncClaudeB;
+  const targetOcToClaude = path.join(tmpRoot, 'synced-oc-claude');
+  const pulledOcToClaude = await syncPull({
+    bundle_path: localOcPush.bundle_path,
+    target_dir: targetOcToClaude,
+    target_agent: 'claude-code',
+  });
+  assert.equal(pulledOcToClaude.import_result.imported, true);
+  assert.equal(pulledOcToClaude.import_result.mode, 'converted_native');
+  const ocClaudeFirst = JSON.parse(fs.readFileSync(pulledOcToClaude.import_result.written_path, 'utf8').trim().split('\n')[0]);
+  assert.equal(ocClaudeFirst.cwd, path.resolve(targetOcToClaude));
+
+  // 5) Fallback mode (dsh without DSH_SHUTTLE_CLI): writes durable handoff file + excludes .shuttle/ from git status
+  delete process.env.DSH_SHUTTLE_CLI;
+  const targetDsh = path.join(tmpRoot, 'synced-dsh');
+  const pulledDsh = await syncPull({
+    bundle_path: localOcPush.bundle_path,
+    target_dir: targetDsh,
+    target_agent: 'dsh',
+  });
+  assert.equal(pulledDsh.workspace_result.extracted, true);
+  assert.ok(pulledDsh.import_result.handoff_path && fs.existsSync(pulledDsh.import_result.handoff_path));
+  assert.ok(pulledDsh.import_result.workspace_handoff_path && fs.existsSync(pulledDsh.import_result.workspace_handoff_path));
+  const excludeContent = fs.readFileSync(path.join(targetDsh, '.git', 'info', 'exclude'), 'utf8');
+  assert.ok(excludeContent.includes('.shuttle/'));
+  const dshGitStatus = runGit(['status', '--porcelain'], targetDsh);
+  assert.ok(!dshGitStatus.includes('.shuttle'), 'Workspace .shuttle/ handoff dir must stay excluded from git status');
+  syncRelay.close();
 
   closeActiveServers();
   fs.rmSync(tmpRoot, { recursive: true, force: true });

@@ -135,3 +135,44 @@ code     = "SS1-" + base64url(payload || checksum)
 2. Joiner derives a 256-bit key via `scrypt("pair-v1:" + normalize(code), salt, N=32768, r=8, p=1, maxmem=128MB)` and sends its `{ name, public_key, sign_public_key }` encrypted with `AES-256-GCM` (`{ salt, iv, tag, ciphertext }`).
 3. Host decrypts and saves the joiner (closing immediately after 3 failed attempts to block brute force), replies with its own identity encrypted under the same pairing code with a fresh salt/IV, and shuts down the listener.
 
+## 6. Whole-Project Sidecar Archive (`SHP1` Binary Stream & `/blob` Relay)
+
+To transfer an entire workspace without bloating the lightweight `shuttle_bundle` JSON or loading large archives into memory, Session Shuttle writes a companion encrypted binary file (`<base>.project.shuttle.bin`) alongside `<base>.shuttle.json` and records a `workspace` metadata object inside the bundle.
+
+### 6.1 `SHP1` Envelope Layout
+
+```text
+[4B magic "SHP1"] [4B uint32BE headerLen] [headerLen B JSON header] [AES-256-GCM ciphertext stream] [16B auth tag]
+```
+
+JSON header fields:
+```jsonc
+{
+  "shuttle_blob": 1,
+  "mode": "x25519",                  // "x25519" | "passphrase" | "none" (none rejected by relay)
+  "workspace_mode": "archive",       // "archive" | "git-bundle"
+  "plain_sha256": "<hex>",
+  "plain_size": 4215800,
+  "ephemeral_public_key": "...",     // x25519 only
+  "salt": "...",
+  "iv": "...",
+  "sender_public_key": "...",
+  "signature": "..."                 // Ed25519 over canonicalJson(header without sender_public_key/signature)
+}
+```
+
+### 6.2 Workspace Modes & Safety Rules
+
+- **`archive`**: Pure-JS POSIX USTAR + GNU LongName (`L`) `.tar.gz` stream. Excludes build artifacts/dependencies (`node_modules`, `.venv`, `dist`, `target`, etc.), respects root `.gitignore`, skips symlinks, preserves `.git/` by default (`include_git: true`), and blocks secret files (`.env`, `.env.*` except `.env.example`/`.sample`/`.template`, `*.pem`, `*.key`, `id_rsa`, `identity*.json`, `contacts.json`) unless `include_secrets: true` **and** encryption is enabled.
+- **`git-bundle`**: Wraps `manifest.json`, `repo.bundle` (`git bundle create --all`), optional `working.patch` (`git diff --binary HEAD`), and optional `untracked.tar.gz` (filtered by the same rules).
+- **Safe Extraction**: Rejects absolute paths, Windows drive letters, `..` traversal, symlinks/hardlinks, and non-empty target directories unless `overwrite: true`.
+
+### 6.3 LAN Dual-Stream & Relay `/blob` API
+
+- **LAN (`shuttle_serve`)**: Returns `X-Shuttle-Workspace-Url` on `GET /bundle/<token>` pointing to the single-use `GET /workspace/<wsToken>` stream so `shuttle_receive` downloads both from a single QR URL.
+- **Relay (`src/relay.mjs`)**:
+  - CLI options: `--store-dir <dir>`, `--blob-max-bytes <bytes>` (default 200 MB), `--max-total-bytes <bytes>` (default 2 GB).
+  - `POST /blob` (optional `?ttl_minutes=`): Streams directly to disk, checks `SHP1` magic + `shuttle_blob === 1` + `mode` in `["x25519", "passphrase"]` (HTTP `400` on plaintext, `413` over single-blob limit, `507` over total quota), returns `201 { code, size_bytes, expires_at }`.
+  - `GET /blob/:code`: Streams ciphertext with `Cache-Control: no-store` and unlinks the file immediately after pickup (`404` if missing/expired).
+
+

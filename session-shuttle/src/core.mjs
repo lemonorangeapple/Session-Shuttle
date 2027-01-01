@@ -2,15 +2,23 @@ import { execFileSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
+import https from 'node:https';
 import os from 'node:os';
 import path from 'node:path';
+import {
+  createGitBundleWorkspace,
+  createProjectArchive,
+  extractProjectArchive,
+} from './archive.mjs';
 import {
   acceptPairingCode,
   computeBundleSha256,
   createPairingCode,
   decryptOrParseBundle,
+  decryptProjectFile,
   decryptWithPairCode,
   encryptBundle,
+  encryptProjectFile,
   encryptWithPairCode,
   ensureDir,
   generatePairCode,
@@ -19,6 +27,7 @@ import {
   getShuttleHome,
   manageContacts,
   packPlaintextBundle,
+  readShp1Header,
 } from './crypto.mjs';
 import { renderQrAscii, renderQrSvgDataUrl } from './qr.mjs';
 
@@ -670,150 +679,622 @@ export async function exportOpenCodeChildren(mainSessionId) {
   }
 }
 
-export async function listSessions(agent) {
-  if (!SUPPORTED_AGENTS.includes(agent)) {
-    throw new Error(`不支持的 agent：${agent}（可选：${SUPPORTED_AGENTS.join(' / ')}）`);
-  }
+function normalizeDirKey(dirPath) {
+  if (!dirPath || typeof dirPath !== 'string') return '';
+  let s = path.resolve(dirPath).replace(/\\/g, '/').replace(/\/+$/, '');
+  if (/^[A-Za-z]:/.test(s)) s = s.toLowerCase();
+  return s;
+}
 
-  if (agent === 'opencode') {
-    const dbPath = getOpenCodeDbPath();
-    if (!fs.existsSync(dbPath)) {
-      return { agent, sessions: [], note: `未找到 OpenCode 数据库（${dbPath}）` };
-    }
-    try {
-      const sqlite = await import('node:sqlite');
-      const db = new sqlite.DatabaseSync(dbPath, { readOnly: true });
-      try {
-        const tables = db
-          .prepare("SELECT name FROM sqlite_master WHERE type = 'table'")
-          .all()
-          .map((r) => r.name);
-        const sessionTable = ['session_v2', 'session', 'sessions'].find((t) => tables.includes(t));
-        if (!sessionTable) return { agent, sessions: [], note: '未识别 OpenCode session 表' };
-        const rows = db.prepare(`SELECT * FROM ${sessionTable} LIMIT 30`).all();
-        const sessions = rows.map((r) => ({
-          session_id: r.id || r.session_id,
-          parent_id: r.parent_id || r.parentID || null,
-          title: r.title || null,
-        }));
-        return { agent, sessions };
-      } finally {
-        db.close();
+function sameDir(a, b) {
+  const ka = normalizeDirKey(a);
+  const kb = normalizeDirKey(b);
+  return Boolean(ka && kb && ka === kb);
+}
+
+function extractTextSnippet(content, maxLen = 80) {
+  let text = '';
+  if (typeof content === 'string') {
+    text = content;
+  } else if (Array.isArray(content)) {
+    for (const block of content) {
+      if (typeof block === 'string' && block.trim()) {
+        text = block;
+        break;
       }
-    } catch (err) {
-      return { agent, sessions: [], note: `读取失败：${err.message}` };
+      if (block && typeof block === 'object' && block.type === 'text' && typeof block.text === 'string' && block.text.trim()) {
+        text = block.text;
+        break;
+      }
+    }
+  }
+  const clean = text.replace(/\s+/g, ' ').trim();
+  if (!clean) return null;
+  return clean.length > maxLen ? clean.slice(0, maxLen) + '…' : clean;
+}
+
+function readHeadText(filePath, maxBytes = 512 * 1024) {
+  const stat = fs.statSync(filePath);
+  if (stat.size <= maxBytes) {
+    return { text: fs.readFileSync(filePath, 'utf8'), size: stat.size, mtimeMs: stat.mtimeMs };
+  }
+  const fd = fs.openSync(filePath, 'r');
+  try {
+    const buf = Buffer.alloc(maxBytes);
+    const read = fs.readSync(fd, buf, 0, maxBytes, 0);
+    return { text: buf.subarray(0, read).toString('utf8'), size: stat.size, mtimeMs: stat.mtimeMs };
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+function parseSessionFileMeta(filePath, agent) {
+  let head;
+  try {
+    head = readHeadText(filePath);
+  } catch {
+    return {
+      agent,
+      session_id: path.basename(filePath, path.extname(filePath)),
+      path: filePath,
+      project_dir: null,
+      title: null,
+      message_count: 0,
+      size_bytes: 0,
+      updated_at: null,
+    };
+  }
+
+  let project_dir = null;
+  let title = null;
+  let message_count = 0;
+  let session_id = path.basename(filePath, path.extname(filePath));
+
+  if (filePath.endsWith('.jsonl')) {
+    const lines = head.text.split('\n');
+    for (const rawLine of lines) {
+      const line = rawLine.trim();
+      if (!line) continue;
+      let obj;
+      try {
+        obj = JSON.parse(line);
+      } catch {
+        continue;
+      }
+      if (!project_dir) {
+        const candidateCwd =
+          obj.cwd ||
+          obj.project_dir ||
+          obj.payload?.cwd ||
+          obj.message?.cwd ||
+          obj.meta?.cwd ||
+          null;
+        if (typeof candidateCwd === 'string' && candidateCwd.trim()) {
+          project_dir = candidateCwd.trim();
+        }
+      }
+      if (obj.type === 'session_meta' && obj.payload?.id) {
+        session_id = String(obj.payload.id);
+      } else if (typeof obj.sessionId === 'string' && obj.sessionId.trim()) {
+        session_id = obj.sessionId.trim();
+      }
+      const inner = obj.message || obj.payload || obj;
+      const role = inner.role || obj.role || obj.type;
+      if (role === 'user' || role === 'assistant') {
+        message_count += 1;
+        if (!title && role === 'user') {
+          title = extractTextSnippet(inner.content ?? inner.text);
+        }
+      }
+    }
+  } else {
+    try {
+      const data = JSON.parse(head.text);
+      project_dir = data.info?.directory || data.directory || data.project_dir || data.cwd || null;
+      title = data.info?.title || data.title || null;
+      if (data.info?.id || data.id) session_id = String(data.info?.id || data.id);
+      if (Array.isArray(data.messages)) {
+        message_count = data.messages.length;
+        if (!title) {
+          for (const m of data.messages) {
+            const role = m.info?.role || m.role;
+            if (role === 'user') {
+              const firstText = Array.isArray(m.parts)
+                ? m.parts.find((p) => p?.type === 'text' && p.text)?.text
+                : m.content ?? m.text;
+              title = extractTextSnippet(firstText);
+              if (title) break;
+            }
+          }
+        }
+      }
+    } catch {
+      // truncated large JSON head — keep defaults
     }
   }
 
-  let dir = null;
-  let extPred = (p) => p.endsWith('.jsonl');
-  if (agent === 'claude-code') dir = path.join(getClaudeHome(), 'projects');
-  else if (agent === 'codex') dir = path.join(getCodexHome(), 'sessions');
-  else if (agent === 'dsh') dir = path.join(getDshHome(), 'sessions');
-  else if (agent === 'gemini-cli') {
-    dir = path.join(getGeminiHome(), 'tmp');
-    extPred = (p) => p.endsWith('.json') || p.endsWith('.jsonl');
-  } else if (agent === 'qwen-code') {
-    dir = path.join(getQwenHome(), 'sessions');
-    extPred = (p) => p.endsWith('.json') || p.endsWith('.jsonl');
-  } else if (agent === 'antigravity') {
-    dir = path.join(getAntigravityHome(), 'brain');
-    extPred = (p) => p.endsWith('.jsonl') || p.endsWith('.json');
-  } else {
-    return { agent, sessions: [], note: 'generic 模式请直接通过 session_file 指定文件' };
-  }
-
-  const files = findFilesRecursive(dir, extPred).sort((a, b) => b.mtimeMs - a.mtimeMs).slice(0, 20);
   return {
     agent,
-    sessions: files.map((f) => ({
-      session_id: path.basename(f.path, path.extname(f.path)),
-      path: f.path,
-      updated_at: new Date(f.mtimeMs).toISOString(),
-    })),
+    session_id,
+    path: filePath,
+    project_dir,
+    title,
+    message_count,
+    size_bytes: head.size,
+    updated_at: new Date(head.mtimeMs).toISOString(),
   };
 }
 
-function resolveSessionSource(agent, session_id, session_file) {
+function getAgentSessionSourceSpec(agent) {
+  if (agent === 'claude-code') return { dir: path.join(getClaudeHome(), 'projects'), pred: (p) => p.endsWith('.jsonl') };
+  if (agent === 'codex') return { dir: path.join(getCodexHome(), 'sessions'), pred: (p) => p.endsWith('.jsonl') };
+  if (agent === 'dsh') return { dir: path.join(getDshHome(), 'sessions'), pred: (p) => p.endsWith('.jsonl') };
+  if (agent === 'gemini-cli') return { dir: path.join(getGeminiHome(), 'tmp'), pred: (p) => p.endsWith('.json') || p.endsWith('.jsonl') };
+  if (agent === 'qwen-code') return { dir: path.join(getQwenHome(), 'sessions'), pred: (p) => p.endsWith('.json') || p.endsWith('.jsonl') };
+  if (agent === 'antigravity') return { dir: path.join(getAntigravityHome(), 'brain'), pred: (p) => p.endsWith('.jsonl') || p.endsWith('.json') };
+  return null;
+}
+
+function readOpenCodeSessionFromDb(db, tables, sessionRow, sessionCols) {
+  const idCol = ['id', 'session_id'].find((c) => sessionCols.includes(c));
+  const sessionId = sessionRow[idCol];
+  const msgTable = ['session_message', 'message', 'messages'].find((t) => tables.includes(t));
+  const partTable = ['part', 'parts', 'message_part'].find((t) => tables.includes(t));
+  const msgCols = msgTable ? getTableColumns(db, msgTable) : [];
+  const msgSessionCol = ['session_id', 'sessionID'].find((c) => msgCols.includes(c));
+  const partCols = partTable ? getTableColumns(db, partTable) : [];
+  const partMsgCol = ['message_id', 'messageID'].find((c) => partCols.includes(c));
+
+  const messages = [];
+  if (msgTable && msgSessionCol) {
+    const msgRows = db.prepare(`SELECT * FROM ${msgTable} WHERE ${msgSessionCol} = ?`).all(sessionId);
+    for (const m of msgRows) {
+      let parsedData = m;
+      if (typeof m.data === 'string') {
+        try {
+          parsedData = { ...m, ...JSON.parse(m.data) };
+        } catch {
+          // keep as-is
+        }
+      }
+      const parts = [];
+      if (partTable && partMsgCol && m.id) {
+        const partRows = db.prepare(`SELECT * FROM ${partTable} WHERE ${partMsgCol} = ?`).all(m.id);
+        for (const p of partRows) {
+          if (typeof p.data === 'string') {
+            try {
+              parts.push(JSON.parse(p.data));
+              continue;
+            } catch {
+              // keep as-is
+            }
+          }
+          parts.push(p);
+        }
+      }
+      messages.push({
+        info: parsedData,
+        ...(parts.length > 0 ? { parts } : {}),
+      });
+    }
+  }
+  return JSON.stringify({ info: sessionRow, messages });
+}
+
+async function listOpenCodeSessions({ project_dir = null, limit = 30 } = {}) {
+  const dbPath = getOpenCodeDbPath();
+  if (!fs.existsSync(dbPath)) {
+    return { sessions: [], note: `未找到 OpenCode 数据库（${dbPath}）` };
+  }
+  try {
+    const sqlite = await import('node:sqlite');
+    const db = new sqlite.DatabaseSync(dbPath, { readOnly: true });
+    try {
+      const tables = db
+        .prepare("SELECT name FROM sqlite_master WHERE type = 'table'")
+        .all()
+        .map((r) => r.name);
+      const sessionTable = ['session_v2', 'session', 'sessions'].find((t) => tables.includes(t));
+      if (!sessionTable) return { sessions: [], note: '未识别 OpenCode session 表' };
+      const cols = getTableColumns(db, sessionTable);
+      const idCol = ['id', 'session_id'].find((c) => cols.includes(c));
+      const parentCol = ['parent_id', 'parentID', 'parent_session_id'].find((c) => cols.includes(c));
+      const dirCol = ['directory', 'cwd', 'project_dir', 'path'].find((c) => cols.includes(c));
+      const updatedCol = ['time_updated', 'updated_at', 'time_created', 'created_at'].find((c) => cols.includes(c));
+      if (!idCol) return { sessions: [], note: `表 ${sessionTable} 缺少 id 字段` };
+
+      const rows = db.prepare(`SELECT * FROM ${sessionTable}`).all();
+      const childCounts = new Map();
+      if (parentCol) {
+        for (const r of rows) {
+          const pid = r[parentCol];
+          if (pid) childCounts.set(pid, (childCounts.get(pid) || 0) + 1);
+        }
+      }
+
+      let sessions = rows.map((r) => {
+        const sid = r[idCol];
+        const rawUpdated = updatedCol ? r[updatedCol] : null;
+        let updated_at = null;
+        if (typeof rawUpdated === 'number') {
+          updated_at = new Date(rawUpdated > 1e12 ? rawUpdated : rawUpdated * 1000).toISOString();
+        } else if (typeof rawUpdated === 'string' && rawUpdated) {
+          const d = new Date(rawUpdated);
+          updated_at = Number.isNaN(d.getTime()) ? null : d.toISOString();
+        }
+        return {
+          agent: 'opencode',
+          session_id: sid,
+          parent_id: parentCol ? r[parentCol] || null : null,
+          child_count: childCounts.get(sid) || 0,
+          project_dir: dirCol ? r[dirCol] || null : null,
+          title: r.title || null,
+          updated_at,
+        };
+      });
+
+      if (project_dir) {
+        sessions = sessions.filter((s) => s.project_dir && sameDir(s.project_dir, project_dir));
+      }
+      sessions.sort((a, b) => String(b.updated_at || '').localeCompare(String(a.updated_at || '')));
+      return { sessions: sessions.slice(0, limit) };
+    } finally {
+      db.close();
+    }
+  } catch (err) {
+    return { sessions: [], note: `读取失败：${err.message}` };
+  }
+}
+
+export async function listSessions(agent = 'all', { project_dir = null, limit = 30 } = {}) {
+  const max = Number.isFinite(Number(limit)) && Number(limit) > 0 ? Math.floor(Number(limit)) : 30;
+  if (agent === 'all') {
+    const allSessions = [];
+    const notes = {};
+    for (const ag of SUPPORTED_AGENTS) {
+      if (ag === 'generic') continue;
+      const res = await listSessions(ag, { project_dir, limit: max });
+      allSessions.push(...res.sessions);
+      if (res.note) notes[ag] = res.note;
+    }
+    allSessions.sort((a, b) => String(b.updated_at || '').localeCompare(String(a.updated_at || '')));
+    return {
+      agent: 'all',
+      sessions: allSessions.slice(0, max),
+      ...(Object.keys(notes).length > 0 ? { notes } : {}),
+    };
+  }
+
+  if (!SUPPORTED_AGENTS.includes(agent)) {
+    throw new Error(`不支持的 agent：${agent}（可选：all / ${SUPPORTED_AGENTS.join(' / ')}）`);
+  }
+
+  if (agent === 'opencode') {
+    const res = await listOpenCodeSessions({ project_dir, limit: max });
+    return { agent, ...res };
+  }
+
+  const spec = getAgentSessionSourceSpec(agent);
+  if (!spec) {
+    return { agent, sessions: [], note: 'generic 模式请直接通过 session_file 指定文件' };
+  }
+
+  const files = findFilesRecursive(spec.dir, spec.pred).sort((a, b) => b.mtimeMs - a.mtimeMs);
+  let sessions = files.slice(0, Math.max(max * 3, 60)).map((f) => parseSessionFileMeta(f.path, agent));
+  if (project_dir) {
+    sessions = sessions.filter((s) => s.project_dir && sameDir(s.project_dir, project_dir));
+  }
+  return {
+    agent,
+    sessions: sessions.slice(0, max),
+  };
+}
+
+export async function listWorkspaces({ agent = 'all', project_dir = null, limit = 50 } = {}) {
+  const { sessions, notes } = await listSessions(agent, { project_dir, limit: Math.max(Number(limit) || 50, 50) });
+  const grouped = new Map();
+
+  for (const s of sessions) {
+    // Skip child sub-sessions at top level of workspace listing
+    if (s.parent_id) continue;
+    const key = s.project_dir ? normalizeDirKey(s.project_dir) : '__unbound__';
+    if (!grouped.has(key)) {
+      const wsDir = s.project_dir || null;
+      const git = wsDir && fs.existsSync(wsDir) ? collectGitInfo(wsDir) : null;
+      grouped.set(key, {
+        project_dir: wsDir,
+        exists: Boolean(wsDir && fs.existsSync(wsDir)),
+        is_git_repo: Boolean(git),
+        git_branch: git?.branch || null,
+        git_dirty: git ? git.dirty : null,
+        agents: new Set(),
+        session_count: 0,
+        latest_updated_at: null,
+        sessions: [],
+      });
+    }
+    const entry = grouped.get(key);
+    entry.agents.add(s.agent);
+    entry.session_count += 1;
+    if (s.updated_at && (!entry.latest_updated_at || s.updated_at > entry.latest_updated_at)) {
+      entry.latest_updated_at = s.updated_at;
+    }
+    entry.sessions.push(s);
+  }
+
+  const workspaces = Array.from(grouped.values())
+    .map((w) => ({
+      ...w,
+      agents: Array.from(w.agents),
+      sessions: w.sessions.sort((a, b) => String(b.updated_at || '').localeCompare(String(a.updated_at || ''))),
+    }))
+    .sort((a, b) => String(b.latest_updated_at || '').localeCompare(String(a.latest_updated_at || '')))
+    .slice(0, Number.isFinite(Number(limit)) && Number(limit) > 0 ? Math.floor(Number(limit)) : 50);
+
+  return {
+    workspaces,
+    ...(notes ? { notes } : {}),
+  };
+}
+
+async function resolveOpenCodeFromSqlite(session_id, project_dir, requireProjectMatch) {
+  const dbPath = getOpenCodeDbPath();
+  if (!fs.existsSync(dbPath)) return null;
+  let sqlite;
+  try {
+    sqlite = await import('node:sqlite');
+  } catch {
+    return null;
+  }
+  const db = new sqlite.DatabaseSync(dbPath, { readOnly: true });
+  try {
+    const tables = db
+      .prepare("SELECT name FROM sqlite_master WHERE type = 'table'")
+      .all()
+      .map((r) => r.name);
+    const sessionTable = ['session_v2', 'session', 'sessions'].find((t) => tables.includes(t));
+    if (!sessionTable) return null;
+    const cols = getTableColumns(db, sessionTable);
+    const idCol = ['id', 'session_id'].find((c) => cols.includes(c));
+    const parentCol = ['parent_id', 'parentID', 'parent_session_id'].find((c) => cols.includes(c));
+    const dirCol = ['directory', 'cwd', 'project_dir', 'path'].find((c) => cols.includes(c));
+    const updatedCol = ['time_updated', 'updated_at', 'time_created', 'created_at'].find((c) => cols.includes(c));
+    if (!idCol) return null;
+
+    let rows = db.prepare(`SELECT * FROM ${sessionTable}`).all();
+    // Prefer root sessions when selecting automatically
+    let row = null;
+    if (session_id) {
+      row = rows.find((r) => r[idCol] === session_id) || null;
+    } else {
+      let candidates = parentCol ? rows.filter((r) => !r[parentCol]) : rows;
+      if (candidates.length === 0) candidates = rows;
+      if (project_dir && dirCol) {
+        const matched = candidates.filter((r) => r[dirCol] && sameDir(r[dirCol], project_dir));
+        if (matched.length > 0) candidates = matched;
+        else if (requireProjectMatch) return null;
+      }
+      if (updatedCol) {
+        candidates = candidates.slice().sort((a, b) => String(b[updatedCol] || '').localeCompare(String(a[updatedCol] || '')));
+      }
+      row = candidates[0] || null;
+    }
+    if (!row) return null;
+    const raw = readOpenCodeSessionFromDb(db, tables, row, cols);
+    return {
+      raw,
+      rawFormat: 'json',
+      source: `sqlite:${dbPath}#${row[idCol]}`,
+      sessionId: row[idCol],
+      detectedProjectDir: dirCol ? row[dirCol] || null : null,
+    };
+  } finally {
+    db.close();
+  }
+}
+
+async function resolveSessionSource(agent, session_id, session_file, project_dir = null, { requireProjectMatch = false } = {}) {
   if (session_file) {
     if (!fs.existsSync(session_file)) {
       throw new Error(`指定的会话文件不存在：${session_file}`);
     }
     const raw = fs.readFileSync(session_file, 'utf8');
     const rawFormat = session_file.endsWith('.jsonl') ? 'jsonl' : 'json';
-    const derivedId = session_id || path.basename(session_file, path.extname(session_file));
-    return { raw, rawFormat, source: session_file, sessionId: derivedId };
+    const meta = parseSessionFileMeta(session_file, agent);
+    const derivedId = session_id || meta.session_id || path.basename(session_file, path.extname(session_file));
+    return { raw, rawFormat, source: session_file, sessionId: derivedId, detectedProjectDir: meta.project_dir };
   }
 
   if (agent === 'opencode') {
     const args2x = session_id ? ['session', 'export', session_id] : ['session', 'export'];
-    try {
-      const raw = execFileSync('opencode', args2x, {
-        encoding: 'utf8',
-        maxBuffer: 20 * 1024 * 1024,
-        stdio: ['ignore', 'pipe', 'pipe'],
-      });
-      let sid = session_id || null;
-      if (!sid) {
-        try {
-          const parsed = JSON.parse(raw);
-          sid = parsed.info?.id || parsed.id || null;
-        } catch {
-          // ignore
-        }
-      }
-      return { raw, rawFormat: 'json', source: `opencode ${args2x.join(' ')}`, sessionId: sid };
-    } catch {
-      const args1x = session_id ? ['export', session_id] : ['export'];
+    if (!project_dir || session_id) {
       try {
-        const raw = execFileSync('opencode', args1x, {
+        const raw = execFileSync('opencode', args2x, {
           encoding: 'utf8',
           maxBuffer: 20 * 1024 * 1024,
           stdio: ['ignore', 'pipe', 'pipe'],
         });
-        return { raw, rawFormat: 'json', source: `opencode ${args1x.join(' ')}`, sessionId: session_id || null };
+        let sid = session_id || null;
+        let detectedProjectDir = null;
+        try {
+          const parsed = JSON.parse(raw);
+          if (!sid) sid = parsed.info?.id || parsed.id || null;
+          detectedProjectDir = parsed.info?.directory || parsed.directory || null;
+        } catch {
+          // ignore
+        }
+        return { raw, rawFormat: 'json', source: `opencode ${args2x.join(' ')}`, sessionId: sid, detectedProjectDir };
       } catch {
-        throw new Error('无法调用 opencode session export，请确认 OpenCode 已安装或改用 session_file 指定导出的 JSON 文件');
+        // Fallback to SQLite before trying 1.x CLI
       }
+    }
+
+    const fromDb = await resolveOpenCodeFromSqlite(session_id, project_dir, requireProjectMatch);
+    if (fromDb) return fromDb;
+
+    if (requireProjectMatch && project_dir) {
+      throw new Error(`未在 OpenCode 中找到工作区「${project_dir}」对应的会话`);
+    }
+
+    const args1x = session_id ? ['export', session_id] : ['export'];
+    try {
+      const raw = execFileSync('opencode', args1x, {
+        encoding: 'utf8',
+        maxBuffer: 20 * 1024 * 1024,
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+      return { raw, rawFormat: 'json', source: `opencode ${args1x.join(' ')}`, sessionId: session_id || null, detectedProjectDir: null };
+    } catch {
+      throw new Error('无法调用 opencode session export 且未在 SQLite 数据库找到匹配会话，请确认 OpenCode 已安装或改用 session_file 指定导出的 JSON 文件');
     }
   }
 
-  let dir = null;
-  let pred = (p) => p.endsWith('.jsonl');
-  if (agent === 'claude-code') dir = path.join(getClaudeHome(), 'projects');
-  else if (agent === 'codex') dir = path.join(getCodexHome(), 'sessions');
-  else if (agent === 'dsh') dir = path.join(getDshHome(), 'sessions');
-  else if (agent === 'gemini-cli') {
-    dir = path.join(getGeminiHome(), 'tmp');
-    pred = (p) => p.endsWith('.json') || p.endsWith('.jsonl');
-  } else if (agent === 'qwen-code') {
-    dir = path.join(getQwenHome(), 'sessions');
-    pred = (p) => p.endsWith('.json') || p.endsWith('.jsonl');
-  } else if (agent === 'antigravity') {
-    dir = path.join(getAntigravityHome(), 'brain');
-    pred = (p) => p.endsWith('.jsonl') || p.endsWith('.json');
-  } else {
+  const spec = getAgentSessionSourceSpec(agent);
+  if (!spec) {
     throw new Error(`agent=${agent} 需要通过 session_file 指定会话文件`);
   }
 
-  const files = findFilesRecursive(dir, pred).sort((a, b) => b.mtimeMs - a.mtimeMs);
+  const files = findFilesRecursive(spec.dir, spec.pred).sort((a, b) => b.mtimeMs - a.mtimeMs);
   let target = null;
+  let targetMeta = null;
+
   if (session_id) {
-    target = files.find((f) => path.basename(f.path, path.extname(f.path)) === session_id || f.name.includes(session_id));
+    for (const f of files) {
+      const base = path.basename(f.path, path.extname(f.path));
+      if (base === session_id || f.name.includes(session_id)) {
+        target = f;
+        targetMeta = parseSessionFileMeta(f.path, agent);
+        break;
+      }
+      const meta = parseSessionFileMeta(f.path, agent);
+      if (meta.session_id === session_id) {
+        target = f;
+        targetMeta = meta;
+        break;
+      }
+    }
+  } else if (project_dir) {
+    for (const f of files) {
+      const meta = parseSessionFileMeta(f.path, agent);
+      if (meta.project_dir && sameDir(meta.project_dir, project_dir)) {
+        target = f;
+        targetMeta = meta;
+        break;
+      }
+    }
+    if (!target) {
+      if (requireProjectMatch) {
+        throw new Error(`未在 ${agent} 中找到工作区「${project_dir}」对应的会话`);
+      }
+      target = files[0] || null;
+      targetMeta = target ? parseSessionFileMeta(target.path, agent) : null;
+    }
   } else {
-    target = files[0];
+    target = files[0] || null;
+    targetMeta = target ? parseSessionFileMeta(target.path, agent) : null;
   }
+
   if (!target) {
-    throw new Error(`未在 ${dir} 中找到 ${agent} 会话文件，请使用 session_file 手工指定`);
+    throw new Error(`未在 ${spec.dir} 中找到 ${agent} 会话文件，请使用 session_file 手工指定`);
   }
   const raw = fs.readFileSync(target.path, 'utf8');
   const rawFormat = target.path.endsWith('.jsonl') ? 'jsonl' : 'json';
-  const sid = session_id || path.basename(target.path, path.extname(target.path));
-  return { raw, rawFormat, source: target.path, sessionId: sid };
+  const sid = session_id || targetMeta?.session_id || path.basename(target.path, path.extname(target.path));
+  return { raw, rawFormat, source: target.path, sessionId: sid, detectedProjectDir: targetMeta?.project_dir || null };
 }
 
 function safeFileSegment(str) {
   return String(str || 'session').replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 48);
+}
+
+function companionWorkspacePath(bundlePath) {
+  if (!bundlePath || typeof bundlePath !== 'string') return null;
+  if (bundlePath.endsWith('.shuttle.json')) {
+    return bundlePath.slice(0, -'.shuttle.json'.length) + '.project.shuttle.bin';
+  }
+  return bundlePath + '.project.shuttle.bin';
+}
+
+function uploadFileStream(urlStr, filePath) {
+  return new Promise((resolve, reject) => {
+    const parsed = new URL(urlStr);
+    const mod = parsed.protocol === 'https:' ? https : http;
+    const stat = fs.statSync(filePath);
+    const req = mod.request(
+      parsed,
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/octet-stream',
+          'Content-Length': String(stat.size),
+        },
+      },
+      (res) => {
+        const chunks = [];
+        res.on('data', (c) => chunks.push(c));
+        res.on('end', () => {
+          resolve({
+            ok: res.statusCode >= 200 && res.statusCode < 300,
+            status: res.statusCode,
+            text: Buffer.concat(chunks).toString('utf8'),
+          });
+        });
+      }
+    );
+    req.on('error', reject);
+    const rs = fs.createReadStream(filePath);
+    rs.on('error', (err) => {
+      req.destroy(err);
+      reject(err);
+    });
+    rs.pipe(req);
+  });
+}
+
+function downloadFileStream(urlStr, destPath) {
+  return new Promise((resolve, reject) => {
+    const parsed = new URL(urlStr);
+    const mod = parsed.protocol === 'https:' ? https : http;
+    ensureDir(path.dirname(destPath));
+    const req = mod.get(parsed, (res) => {
+      if (res.statusCode < 200 || res.statusCode >= 300) {
+        const chunks = [];
+        res.on('data', (c) => chunks.push(c));
+        res.on('end', () => {
+          resolve({ ok: false, status: res.statusCode, text: Buffer.concat(chunks).toString('utf8') });
+        });
+        return;
+      }
+      const out = fs.createWriteStream(destPath);
+      let bytes = 0;
+      res.on('data', (c) => {
+        bytes += c.length;
+      });
+      res.on('error', (err) => {
+        out.destroy();
+        try {
+          if (fs.existsSync(destPath)) fs.unlinkSync(destPath);
+        } catch {
+          // ignore
+        }
+        reject(err);
+      });
+      out.on('error', (err) => {
+        res.destroy();
+        try {
+          if (fs.existsSync(destPath)) fs.unlinkSync(destPath);
+        } catch {
+          // ignore
+        }
+        reject(err);
+      });
+      out.on('finish', () => {
+        resolve({ ok: true, status: res.statusCode, size_bytes: bytes });
+      });
+      res.pipe(out);
+    });
+    req.on('error', reject);
+  });
 }
 
 export async function packSession({
@@ -826,9 +1307,18 @@ export async function packSession({
   encrypt_to_contact = null,
   passphrase = null,
   summarize_old = false,
+  include_project = 'none',
+  include_git = true,
+  exclude = [],
+  include_secrets = false,
+  respect_gitignore = true,
+  _require_project_match = false,
 }) {
   if (!SUPPORTED_AGENTS.includes(agent)) {
     throw new Error(`不支持的 agent：${agent}（可选：${SUPPORTED_AGENTS.join(' / ')}）`);
+  }
+  if (!['none', 'archive', 'git-bundle'].includes(include_project)) {
+    throw new Error(`不支持的 include_project 模式：${include_project}（可选：none / archive / git-bundle）`);
   }
 
   let resolvedEncryptTo = encrypt_to || null;
@@ -837,8 +1327,24 @@ export async function packSession({
     resolvedEncryptTo = contact.public_key;
   }
 
-  const { raw, rawFormat, source, sessionId } = resolveSessionSource(agent, session_id, session_file);
-  const git = collectGitInfo(project_dir);
+  if (include_project !== 'none') {
+    if (!project_dir || !fs.existsSync(project_dir)) {
+      throw new Error('启用 include_project 时必须提供有效的 project_dir');
+    }
+    if (include_secrets && !resolvedEncryptTo && !passphrase) {
+      throw new Error('安全策略拒绝：包含敏感文件时必须启用加密（encrypt_to / encrypt_to_contact / passphrase）');
+    }
+  }
+
+  const { raw, rawFormat, source, sessionId, detectedProjectDir } = await resolveSessionSource(
+    agent,
+    session_id,
+    session_file,
+    project_dir,
+    { requireProjectMatch: _require_project_match }
+  );
+  const resolvedProjectDir = project_dir || detectedProjectDir || null;
+  const git = collectGitInfo(resolvedProjectDir);
   const transcript_markdown = normalizeTranscript(raw, rawFormat, agent, { summarizeOld: summarize_old });
 
   let children = [];
@@ -849,23 +1355,84 @@ export async function packSession({
     children_note = childResult.note || null;
   }
 
+  const { identity } = getOrCreateIdentity();
+  const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+  const baseName = `${stamp}-${safeFileSegment(agent)}-${safeFileSegment(sessionId || 'latest')}`;
+  const outboxDir = getOutboxDir();
+  const bundle_path = path.join(outboxDir, `${baseName}.shuttle.json`);
+
+  let workspace = null;
+  let workspace_summary = null;
+  if (include_project !== 'none') {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'shuttle-ws-'));
+    try {
+      const tmpArchive = path.join(tmpDir, 'workspace.tar.gz');
+      const archRes =
+        include_project === 'git-bundle'
+          ? await createGitBundleWorkspace({
+              projectDir: project_dir,
+              outPath: tmpArchive,
+              exclude,
+              includeSecrets: include_secrets,
+            })
+          : await createProjectArchive({
+              projectDir: project_dir,
+              outPath: tmpArchive,
+              includeGit: include_git,
+              exclude,
+              includeSecrets: include_secrets,
+              respectGitignore: respect_gitignore,
+            });
+
+      const blobPath = path.join(outboxDir, `${baseName}.project.shuttle.bin`);
+      const encBlob = await encryptProjectFile({
+        inPath: tmpArchive,
+        outPath: blobPath,
+        encryptTo: resolvedEncryptTo,
+        passphrase,
+        workspaceMode: include_project,
+        plainSha256: archRes.sha256,
+        plainSize: archRes.size_bytes,
+        senderIdentity: identity,
+      });
+
+      workspace = {
+        mode: include_project,
+        sha256: archRes.sha256,
+        size_bytes: encBlob.size_bytes,
+        plain_size_bytes: archRes.size_bytes,
+        file_count: archRes.file_count,
+        has_git: archRes.has_git,
+        excluded_count: archRes.excluded_count,
+        excluded_secrets: archRes.excluded_secrets,
+        included_secrets: archRes.included_secrets,
+        encryption_mode: encBlob.encryption_mode,
+        encrypted_archive_path: blobPath,
+        dependency_hints: archRes.dependency_hints,
+      };
+      workspace_summary = workspace;
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  }
+
   const bundle = {
     shuttle_bundle: 1,
     created_at: new Date().toISOString(),
     source_agent: agent,
     session_id: sessionId || null,
     source,
-    project_dir: project_dir || null,
+    project_dir: resolvedProjectDir,
     note: note || null,
     git,
     raw_format: rawFormat,
     raw,
     transcript_markdown,
     ...(children.length > 0 ? { children } : {}),
+    ...(workspace ? { workspace } : {}),
   };
   bundle.sha256 = computeBundleSha256(bundle);
 
-  const { identity } = getOrCreateIdentity();
   let fileContent;
   let encryption_mode = 'none';
   let compressed = false;
@@ -886,9 +1453,6 @@ export async function packSession({
     compressed = plain.compressed;
   }
 
-  const stamp = new Date().toISOString().replace(/[:.]/g, '-');
-  const fileName = `${stamp}-${safeFileSegment(agent)}-${safeFileSegment(sessionId || 'latest')}.shuttle.json`;
-  const bundle_path = path.join(getOutboxDir(), fileName);
   fs.writeFileSync(bundle_path, fileContent, 'utf8');
 
   appendHistory({
@@ -910,6 +1474,7 @@ export async function packSession({
     compressed,
     children_count: children.length,
     ...(children_note ? { children_note } : {}),
+    ...(workspace_summary ? { workspace: workspace_summary } : {}),
     size_bytes: Buffer.byteLength(fileContent, 'utf8'),
     git_head: git?.head || null,
   };
@@ -927,40 +1492,87 @@ function getLanIp() {
   return '127.0.0.1';
 }
 
-export async function serveBundle({ bundle_path, port = 0, ttl_minutes = 30 }) {
+export async function serveBundle({ bundle_path, workspace_path = null, port = 0, ttl_minutes = 30 }) {
   if (!bundle_path || !fs.existsSync(bundle_path)) {
     throw new Error(`交接包文件不存在：${bundle_path}`);
   }
   const content = fs.readFileSync(bundle_path);
+  const autoWs = companionWorkspacePath(bundle_path);
+  const resolvedWsPath = workspace_path || (autoWs && fs.existsSync(autoWs) ? autoWs : null);
+  const hasWorkspace = Boolean(resolvedWsPath && fs.existsSync(resolvedWsPath));
+  const wsSize = hasWorkspace ? fs.statSync(resolvedWsPath).size : 0;
+
   const token = crypto.randomBytes(16).toString('hex'); // 128-bit token
+  const wsToken = hasWorkspace ? crypto.randomBytes(16).toString('hex') : null;
   const ttlMs = Math.max(Number(ttl_minutes) || 30, 0.001) * 60_000;
   const expiresAt = Date.now() + ttlMs;
-  let consumed = false;
+  let bundleConsumed = false;
+  let wsConsumed = !hasWorkspace;
 
   let record;
-  const server = http.createServer((req, res) => {
-    const reqUrl = new URL(req.url || '/', `http://${req.headers.host || 'localhost'}`);
-    if (req.method !== 'GET' || reqUrl.pathname !== `/bundle/${token}`) {
-      res.writeHead(404, { 'Content-Type': 'application/json; charset=utf-8' });
-      res.end(JSON.stringify({ error: '链接无效' }));
-      return;
-    }
-    if (consumed || Date.now() >= expiresAt) {
-      res.writeHead(410, { 'Content-Type': 'application/json; charset=utf-8' });
-      res.end(JSON.stringify({ error: '链接已失效或已过期' }));
-      return;
-    }
-    consumed = true;
-    res.writeHead(200, {
-      'Content-Type': 'application/json; charset=utf-8',
-      'Content-Length': content.length,
-      'Cache-Control': 'no-store',
-    });
-    res.end(content, () => {
+  let lanIp = getLanIp();
+  let actualPort = 0;
+
+  const maybeClose = () => {
+    if (bundleConsumed && wsConsumed) {
       clearTimeout(record.timer);
       activeServers.delete(record);
-      server.close();
-    });
+      try {
+        server.close();
+      } catch {
+        // ignore
+      }
+    }
+  };
+
+  const server = http.createServer((req, res) => {
+    const reqUrl = new URL(req.url || '/', `http://${req.headers.host || 'localhost'}`);
+
+    if (req.method === 'GET' && reqUrl.pathname === `/bundle/${token}`) {
+      if (bundleConsumed || Date.now() >= expiresAt) {
+        res.writeHead(410, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({ error: '链接已失效或已过期' }));
+        return;
+      }
+      bundleConsumed = true;
+      const headers = {
+        'Content-Type': 'application/json; charset=utf-8',
+        'Content-Length': content.length,
+        'Cache-Control': 'no-store',
+      };
+      if (hasWorkspace) {
+        const hostHeader = req.headers.host || `${lanIp}:${actualPort}`;
+        headers['X-Shuttle-Workspace-Url'] = `http://${hostHeader}/workspace/${wsToken}`;
+      }
+      res.writeHead(200, headers);
+      res.end(content, maybeClose);
+      return;
+    }
+
+    if (hasWorkspace && req.method === 'GET' && reqUrl.pathname === `/workspace/${wsToken}`) {
+      if (wsConsumed || Date.now() >= expiresAt) {
+        res.writeHead(410, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({ error: '项目下载链接已失效或已过期' }));
+        return;
+      }
+      wsConsumed = true;
+      res.writeHead(200, {
+        'Content-Type': 'application/octet-stream',
+        'Content-Length': wsSize,
+        'Cache-Control': 'no-store',
+      });
+      const rs = fs.createReadStream(resolvedWsPath);
+      rs.on('error', () => {
+        res.destroy();
+        maybeClose();
+      });
+      res.on('close', maybeClose);
+      rs.pipe(res);
+      return;
+    }
+
+    res.writeHead(404, { 'Content-Type': 'application/json; charset=utf-8' });
+    res.end(JSON.stringify({ error: '链接无效' }));
   });
 
   await new Promise((resolve, reject) => {
@@ -969,13 +1581,15 @@ export async function serveBundle({ bundle_path, port = 0, ttl_minutes = 30 }) {
   });
 
   const addr = server.address();
-  const actualPort = addr.port;
-  const lanIp = getLanIp();
+  actualPort = addr.port;
   const url = `http://${lanIp}:${actualPort}/bundle/${token}`;
   const local_url = `http://127.0.0.1:${actualPort}/bundle/${token}`;
+  const workspace_url = hasWorkspace ? `http://${lanIp}:${actualPort}/workspace/${wsToken}` : null;
+  const workspace_local_url = hasWorkspace ? `http://127.0.0.1:${actualPort}/workspace/${wsToken}` : null;
 
   const timer = setTimeout(() => {
-    consumed = true;
+    bundleConsumed = true;
+    wsConsumed = true;
     activeServers.delete(record);
     server.close();
   }, ttlMs);
@@ -1001,6 +1615,13 @@ export async function serveBundle({ bundle_path, port = 0, ttl_minutes = 30 }) {
     expires_at: new Date(expiresAt).toISOString(),
     qr_ascii,
     qr_svg_data_url,
+    ...(hasWorkspace
+      ? {
+          workspace_url,
+          workspace_local_url,
+          workspace_size_bytes: wsSize,
+        }
+      : {}),
   };
 }
 
@@ -1008,7 +1629,289 @@ function encodeClaudeProjectPath(projectDir) {
   return path.resolve(projectDir).replace(/[:\\/]/g, '-');
 }
 
-function performTargetImport({ bundle, target_agent, project_dir, apply }) {
+function extractNormalizedMessages(bundle) {
+  const out = [];
+  if (bundle.raw_format === 'json') {
+    try {
+      const data = JSON.parse(bundle.raw);
+      const list = Array.isArray(data?.messages) ? data.messages : Array.isArray(data) ? data : [];
+      for (const msg of list) {
+        if (!msg || typeof msg !== 'object') continue;
+        const role = msg.info?.role || msg.role || 'user';
+        const text = Array.isArray(msg.parts)
+          ? formatOpenCodeParts(msg.parts, false)
+          : msg.content !== undefined
+            ? formatGenericContent(msg.content, false)
+            : typeof msg.text === 'string'
+              ? msg.text
+              : '';
+        if (text.trim()) {
+          out.push({ role: role === 'assistant' ? 'assistant' : 'user', text: text.trim() });
+        }
+      }
+    } catch {
+      // fall through to markdown parsing
+    }
+  } else if (bundle.raw_format === 'jsonl') {
+    for (const rawLine of String(bundle.raw || '').split('\n')) {
+      const line = rawLine.trim();
+      if (!line) continue;
+      try {
+        const item = JSON.parse(line);
+        const inner = item.message || item.payload || item;
+        const role = inner.role || item.role || item.type;
+        if (role !== 'user' && role !== 'assistant' && role !== 'system') continue;
+        let text = '';
+        if (inner.content !== undefined) text = formatGenericContent(inner.content, false);
+        else if (typeof inner.text === 'string') text = inner.text;
+        if (text.trim()) {
+          out.push({ role: role === 'assistant' ? 'assistant' : 'user', text: text.trim() });
+        }
+      } catch {
+        // skip invalid line
+      }
+    }
+  }
+
+  if (out.length === 0 && bundle.transcript_markdown) {
+    const sections = String(bundle.transcript_markdown).split(/\n(?=###\s+)/);
+    for (const sec of sections) {
+      const m = sec.match(/^###\s+([^\n]+)\n+([\s\S]*)$/);
+      if (!m) continue;
+      const role = m[1].trim().toLowerCase() === 'assistant' ? 'assistant' : 'user';
+      const text = m[2].trim();
+      if (text) out.push({ role, text });
+    }
+  }
+  return out;
+}
+
+function rewriteClaudeJsonl(raw, targetProject, sid) {
+  const lines = [];
+  for (const rawLine of String(raw || '').split('\n')) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    try {
+      const obj = JSON.parse(line);
+      if (targetProject) {
+        if (obj.cwd !== undefined || obj.type === 'user' || obj.type === 'assistant') obj.cwd = targetProject;
+        if (obj.project_dir !== undefined) obj.project_dir = targetProject;
+      }
+      if (sid && obj.sessionId !== undefined) obj.sessionId = sid;
+      lines.push(JSON.stringify(obj));
+    } catch {
+      lines.push(rawLine);
+    }
+  }
+  return lines.join('\n') + '\n';
+}
+
+function convertToClaudeJsonl(bundle, targetProject, sid) {
+  const messages = extractNormalizedMessages(bundle);
+  const now = new Date().toISOString();
+  let parentUuid = null;
+  const lines = [];
+  for (let i = 0; i < messages.length; i++) {
+    const msg = messages[i];
+    const uuid = crypto.randomUUID();
+    const contentText =
+      i === 0 && bundle.note
+        ? `[Session Shuttle Handoff from ${bundle.source_agent}: ${bundle.note}]\n\n${msg.text}`
+        : msg.text;
+    const entry = {
+      type: msg.role,
+      uuid,
+      parentUuid,
+      sessionId: sid,
+      cwd: targetProject,
+      timestamp: now,
+      message: {
+        role: msg.role,
+        content: [{ type: 'text', text: contentText }],
+      },
+    };
+    lines.push(JSON.stringify(entry));
+    parentUuid = uuid;
+  }
+  return lines.join('\n') + '\n';
+}
+
+function rewriteCodexJsonl(raw, targetProject, sid) {
+  const lines = [];
+  for (const rawLine of String(raw || '').split('\n')) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    try {
+      const obj = JSON.parse(line);
+      if (targetProject) {
+        if (obj.cwd !== undefined) obj.cwd = targetProject;
+        if (obj.payload && typeof obj.payload === 'object') {
+          if (obj.type === 'session_meta' || obj.type === 'turn_context' || obj.payload.cwd !== undefined) {
+            obj.payload.cwd = targetProject;
+          }
+        }
+      }
+      if (sid && obj.type === 'session_meta' && obj.payload && typeof obj.payload === 'object') {
+        obj.payload.id = sid;
+      }
+      lines.push(JSON.stringify(obj));
+    } catch {
+      lines.push(rawLine);
+    }
+  }
+  return lines.join('\n') + '\n';
+}
+
+function convertToCodexJsonl(bundle, targetProject, sid) {
+  const messages = extractNormalizedMessages(bundle);
+  const now = new Date().toISOString();
+  const lines = [
+    JSON.stringify({
+      timestamp: now,
+      type: 'session_meta',
+      payload: {
+        id: sid,
+        cwd: targetProject,
+        timestamp: now,
+        originator: 'session-shuttle',
+        source_agent: bundle.source_agent,
+      },
+    }),
+  ];
+  for (let i = 0; i < messages.length; i++) {
+    const msg = messages[i];
+    const contentText =
+      i === 0 && bundle.note
+        ? `[Session Shuttle Handoff from ${bundle.source_agent}: ${bundle.note}]\n\n${msg.text}`
+        : msg.text;
+    lines.push(
+      JSON.stringify({
+        timestamp: now,
+        type: 'response_item',
+        payload: {
+          type: 'message',
+          role: msg.role,
+          content: [{ type: msg.role === 'assistant' ? 'output_text' : 'input_text', text: contentText }],
+        },
+      })
+    );
+  }
+  return lines.join('\n') + '\n';
+}
+
+function rewriteOpenCodeJson(raw, targetProject) {
+  if (!targetProject) return raw;
+  try {
+    const data = JSON.parse(raw);
+    if (data && typeof data === 'object') {
+      if (data.info && typeof data.info === 'object') {
+        data.info.directory = targetProject;
+        if (data.info.path && typeof data.info.path === 'object' && data.info.path.root) {
+          data.info.path.root = targetProject;
+        }
+      } else {
+        data.directory = targetProject;
+      }
+      return JSON.stringify(data);
+    }
+  } catch {
+    // keep raw as-is
+  }
+  return raw;
+}
+
+function convertToOpenCodeJson(bundle, targetProject, sid) {
+  const messages = extractNormalizedMessages(bundle);
+  const now = Date.now();
+  return JSON.stringify({
+    info: {
+      id: sid,
+      title: bundle.note || `Handoff from ${bundle.source_agent}`,
+      directory: targetProject,
+      time: { created: now, updated: now },
+    },
+    messages: messages.map((msg, i) => ({
+      info: { id: `msg_${i + 1}`, role: msg.role },
+      parts: [
+        {
+          type: 'text',
+          text:
+            i === 0 && bundle.note
+              ? `[Session Shuttle Handoff from ${bundle.source_agent}: ${bundle.note}]\n\n${msg.text}`
+              : msg.text,
+        },
+      ],
+    })),
+  });
+}
+
+function ensureGitInfoExclude(projectDir, pattern = '.shuttle/') {
+  try {
+    const infoDir = path.join(projectDir, '.git', 'info');
+    if (!fs.existsSync(infoDir)) return;
+    const excludePath = path.join(infoDir, 'exclude');
+    const existing = fs.existsSync(excludePath) ? fs.readFileSync(excludePath, 'utf8') : '';
+    const lines = existing.split(/\r?\n/).map((l) => l.trim());
+    if (!lines.includes(pattern)) {
+      const prefix = existing && !existing.endsWith('\n') ? '\n' : '';
+      fs.writeFileSync(excludePath, `${existing}${prefix}${pattern}\n`, 'utf8');
+    }
+  } catch {
+    // best effort only
+  }
+}
+
+function writeHandoffFiles({ bundle, targetProject, git_check = null, workspace_result = null, write_handoff = true }) {
+  if (!write_handoff) return { handoff_path: null, workspace_handoff_path: null };
+  const sid = safeFileSegment(bundle.session_id || `shuttle-${Date.now()}`);
+  const lines = [
+    '# Session Shuttle Handoff',
+    '',
+    `- **Source Agent**: \`${bundle.source_agent}\``,
+    `- **Session ID**: \`${bundle.session_id || 'unknown'}\``,
+    `- **Created At**: ${bundle.created_at || 'unknown'}`,
+    `- **Workspace**: \`${targetProject || bundle.project_dir || 'unspecified'}\``,
+  ];
+  if (bundle.note) lines.push(`- **Note**: ${bundle.note}`);
+  if (git_check?.status) lines.push(`- **Git Status**: ${git_check.status} — ${git_check.message || ''}`);
+  const hints = workspace_result?.dependency_hints || bundle.workspace?.dependency_hints || [];
+  if (hints.length > 0) lines.push(`- **Suggested Setup**: ${hints.map((h) => `\`${h}\``).join(', ')}`);
+  lines.push('', '---', '', bundle.transcript_markdown || '');
+  const content = lines.join('\n') + '\n';
+
+  const handoffsDir = path.join(getShuttleHome(), 'handoffs');
+  ensureDir(handoffsDir);
+  const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+  const handoff_path = path.join(handoffsDir, `${stamp}-${sid}.md`);
+  fs.writeFileSync(handoff_path, content, 'utf8');
+
+  let workspace_handoff_path = null;
+  if (targetProject && fs.existsSync(targetProject) && fs.statSync(targetProject).isDirectory()) {
+    const wsShuttleDir = path.join(targetProject, '.shuttle');
+    ensureDir(wsShuttleDir);
+    workspace_handoff_path = path.join(wsShuttleDir, 'handoff.md');
+    fs.writeFileSync(workspace_handoff_path, content, 'utf8');
+    ensureGitInfoExclude(targetProject, '.shuttle/');
+  }
+
+  return { handoff_path, workspace_handoff_path };
+}
+
+function buildEffectivePathMap(rawBundle, projectDir) {
+  const config = loadConfig();
+  const baseMap = Array.isArray(config.path_map) ? config.path_map.slice() : [];
+  if (rawBundle.project_dir && projectDir && !sameDir(rawBundle.project_dir, projectDir)) {
+    const alreadyMapped = baseMap.some(
+      (rule) => rule?.from && sameDir(rule.from, rawBundle.project_dir) && rule?.to && sameDir(rule.to, projectDir)
+    );
+    if (!alreadyMapped) {
+      baseMap.unshift({ from: rawBundle.project_dir, to: path.resolve(projectDir) });
+    }
+  }
+  return { ...config, path_map: baseMap };
+}
+
+function performTargetImport({ bundle, target_agent, project_dir, apply, git_check = null, workspace_result = null, write_handoff = true }) {
   const warnings = [];
   if (!apply) {
     return {
@@ -1019,39 +1922,54 @@ function performTargetImport({ bundle, target_agent, project_dir, apply }) {
     };
   }
 
+  const targetProject = project_dir ? path.resolve(project_dir) : bundle.project_dir || process.cwd();
+  const sid = safeFileSegment(bundle.session_id || `shuttle-${Date.now()}`);
+  const isCrossAgent = bundle.source_agent !== target_agent;
+
   if (target_agent === 'opencode') {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'shuttle-opencode-'));
     try {
       const mainFile = path.join(tmpDir, 'main.json');
-      fs.writeFileSync(mainFile, bundle.raw, 'utf8');
+      const isNative = bundle.raw_format === 'json' && bundle.source_agent === 'opencode';
+      const payload = isNative
+        ? rewriteOpenCodeJson(bundle.raw, targetProject)
+        : convertToOpenCodeJson(bundle, targetProject, sid);
+      fs.writeFileSync(mainFile, payload, 'utf8');
       const args = ['session', 'import', mainFile];
-      if (project_dir) args.push('--directory', project_dir);
+      if (targetProject) args.push('--directory', targetProject);
       try {
         execFileSync('opencode', args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
         const importedChildren = [];
-        if (Array.isArray(bundle.children)) {
+        if (isNative && Array.isArray(bundle.children)) {
           for (let i = 0; i < bundle.children.length; i++) {
             const child = bundle.children[i];
             const childFile = path.join(tmpDir, `child-${i}.json`);
-            fs.writeFileSync(childFile, child.raw, 'utf8');
+            fs.writeFileSync(childFile, rewriteOpenCodeJson(child.raw, targetProject), 'utf8');
             const cArgs = ['session', 'import', childFile];
-            if (project_dir) cArgs.push('--directory', project_dir);
+            if (targetProject) cArgs.push('--directory', targetProject);
             execFileSync('opencode', cArgs, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
             importedChildren.push(child.session_id);
           }
         }
+        if (!isNative) {
+          warnings.push('跨 Agent 转换：已将对话文本转换为 OpenCode 导入格式（底层工具调用结构已扁平化）');
+        }
         return {
           imported: true,
-          mode: 'native',
-          message: `已导入 OpenCode 主会话${importedChildren.length > 0 ? `及 ${importedChildren.length} 个子会话` : ''}`,
+          mode: isNative ? 'native' : 'converted_native',
+          workspace_dir: targetProject,
+          message: `已导入 OpenCode 主会话${importedChildren.length > 0 ? `及 ${importedChildren.length} 个子会话` : ''}并绑定工作区 ${targetProject}`,
           imported_children: importedChildren,
           warnings,
         };
       } catch (err) {
+        const handoff = writeHandoffFiles({ bundle, targetProject, git_check, workspace_result, write_handoff });
         return {
           imported: false,
           mode: 'fallback_markdown',
-          message: `OpenCode 原生导入失败（${err.message}），请使用 transcript_markdown 续聊`,
+          workspace_dir: targetProject,
+          ...handoff,
+          message: `OpenCode 原生导入失败（${err.message}），已写入交接文件供续聊`,
           warnings,
         };
       }
@@ -1061,56 +1979,55 @@ function performTargetImport({ bundle, target_agent, project_dir, apply }) {
   }
 
   if (target_agent === 'claude-code') {
-    if (bundle.raw_format !== 'jsonl') {
-      return {
-        imported: false,
-        mode: 'fallback_markdown',
-        message: '源会话不是 JSONL 格式，Claude Code 无法直接写回原生 transcript，已提供归一化 transcript_markdown 续聊。',
-        warnings,
-      };
-    }
-    const targetProject = project_dir || bundle.project_dir || process.cwd();
     const encoded = encodeClaudeProjectPath(targetProject);
     const destDir = path.join(getClaudeHome(), 'projects', encoded);
     ensureDir(destDir);
-    const sid = safeFileSegment(bundle.session_id || `shuttle-${Date.now()}`);
     const destFile = path.join(destDir, `${sid}.jsonl`);
-    fs.writeFileSync(destFile, bundle.raw, 'utf8');
+    const isNative = bundle.raw_format === 'jsonl' && !isCrossAgent;
+    const content = isNative
+      ? rewriteClaudeJsonl(bundle.raw, targetProject, sid)
+      : convertToClaudeJsonl(bundle, targetProject, sid);
+    fs.writeFileSync(destFile, content, 'utf8');
+    if (!isNative) {
+      warnings.push(`跨 Agent 转换：已将 ${bundle.source_agent} 会话转换为 Claude Code JSONL 并绑定工作区`);
+    }
     return {
       imported: true,
-      mode: 'native',
+      mode: isNative ? 'native' : 'converted_native',
+      workspace_dir: targetProject,
       written_path: destFile,
+      resume_cwd: targetProject,
       resume_command: `claude --resume ${sid}`,
-      message: `已写回 Claude Code 会话文件，可执行：claude --resume ${sid}`,
+      message: `已导入 Claude Code 会话并绑定工作区 ${targetProject}，可执行：claude --resume ${sid}`,
       warnings,
     };
   }
 
   if (target_agent === 'codex') {
-    if (bundle.raw_format !== 'jsonl') {
-      return {
-        imported: false,
-        mode: 'fallback_markdown',
-        message: '源会话不是 JSONL 格式，Codex 无法直接写回原生 transcript，已提供归一化 transcript_markdown 续聊。',
-        warnings,
-      };
-    }
     const now = new Date();
     const yyyy = String(now.getUTCFullYear());
     const mm = String(now.getUTCMonth() + 1).padStart(2, '0');
     const dd = String(now.getUTCDate()).padStart(2, '0');
     const destDir = path.join(getCodexHome(), 'sessions', yyyy, mm, dd);
     ensureDir(destDir);
-    const sid = safeFileSegment(bundle.session_id || `shuttle-${Date.now()}`);
     const stamp = now.toISOString().replace(/[:.]/g, '-');
     const destFile = path.join(destDir, `rollout-${stamp}-${sid}.jsonl`);
-    fs.writeFileSync(destFile, bundle.raw, 'utf8');
+    const isNative = bundle.raw_format === 'jsonl' && !isCrossAgent;
+    const content = isNative
+      ? rewriteCodexJsonl(bundle.raw, targetProject, sid)
+      : convertToCodexJsonl(bundle, targetProject, sid);
+    fs.writeFileSync(destFile, content, 'utf8');
+    if (!isNative) {
+      warnings.push(`跨 Agent 转换：已将 ${bundle.source_agent} 会话转换为 Codex rollout JSONL 并绑定工作区`);
+    }
     return {
       imported: true,
-      mode: 'native',
+      mode: isNative ? 'native' : 'converted_native',
+      workspace_dir: targetProject,
       written_path: destFile,
+      resume_cwd: targetProject,
       resume_command: `codex resume ${sid}`,
-      message: `已写回 Codex 会话文件，可执行：codex resume ${sid}`,
+      message: `已导入 Codex 会话并绑定工作区 ${targetProject}，可执行：codex resume ${sid}`,
       warnings,
     };
   }
@@ -1118,10 +2035,13 @@ function performTargetImport({ bundle, target_agent, project_dir, apply }) {
   if (target_agent === 'dsh') {
     const cli = process.env.DSH_SHUTTLE_CLI;
     if (!cli) {
+      const handoff = writeHandoffFiles({ bundle, targetProject, git_check, workspace_result, write_handoff });
       return {
         imported: false,
         mode: 'instructions',
-        message: '未配置环境变量 DSH_SHUTTLE_CLI。请设置后重试，或手动执行：node <dsh-shuttle>/lib/cli.js import --from ' + bundle.source_agent + ' --source <file> --apply；当前可直接使用 transcript_markdown 续聊。',
+        workspace_dir: targetProject,
+        ...handoff,
+        message: '未配置环境变量 DSH_SHUTTLE_CLI。已生成工作区交接文档供 DSH 直接读取续聊；也可设置 DSH_SHUTTLE_CLI 后执行原生导入。',
         warnings,
       };
     }
@@ -1129,23 +2049,32 @@ function performTargetImport({ bundle, target_agent, project_dir, apply }) {
     try {
       const ext = bundle.raw_format === 'jsonl' ? '.jsonl' : '.json';
       const srcFile = path.join(tmpDir, `source${ext}`);
-      fs.writeFileSync(srcFile, bundle.raw, 'utf8');
+      const rewritten =
+        bundle.raw_format === 'json'
+          ? rewriteOpenCodeJson(bundle.raw, targetProject)
+          : rewriteClaudeJsonl(bundle.raw, targetProject, sid);
+      fs.writeFileSync(srcFile, rewritten, 'utf8');
       const args = [cli, 'import', '--from', bundle.source_agent, '--source', srcFile, '--apply'];
       const output = execFileSync(process.execPath, args, {
+        cwd: fs.existsSync(targetProject) ? targetProject : undefined,
         encoding: 'utf8',
         stdio: ['ignore', 'pipe', 'pipe'],
       }).trim();
       return {
         imported: true,
         mode: 'native',
-        message: output || '已通过 dsh-shuttle 导入 DSH 会话',
+        workspace_dir: targetProject,
+        message: output || `已通过 dsh-shuttle 导入 DSH 会话（工作区：${targetProject}）`,
         warnings,
       };
     } catch (err) {
+      const handoff = writeHandoffFiles({ bundle, targetProject, git_check, workspace_result, write_handoff });
       return {
         imported: false,
         mode: 'fallback_markdown',
-        message: `调用 dsh-shuttle 失败（${err.message}），已降级为归一化 transcript_markdown 续聊`,
+        workspace_dir: targetProject,
+        ...handoff,
+        message: `调用 dsh-shuttle 失败（${err.message}），已写入交接文件供续聊`,
         warnings,
       };
     } finally {
@@ -1153,10 +2082,13 @@ function performTargetImport({ bundle, target_agent, project_dir, apply }) {
     }
   }
 
+  const handoff = writeHandoffFiles({ bundle, targetProject, git_check, workspace_result, write_handoff });
   return {
     imported: false,
     mode: 'fallback_markdown',
-    message: `${target_agent} 暂使用归一化 transcript_markdown 续聊。`,
+    workspace_dir: targetProject,
+    ...handoff,
+    message: `${target_agent} 暂使用归一化交接文档续聊（已自动写入 handoff 文件）。`,
     warnings,
   };
 }
@@ -1168,7 +2100,9 @@ export function unpackBundle({
   apply = false,
   apply_diff = false,
   passphrase = null,
+  write_handoff = true,
   _direction = 'unpack',
+  _workspace_result = null,
 }) {
   if (!SUPPORTED_AGENTS.includes(target_agent)) {
     throw new Error(`不支持的目标 agent：${target_agent}（可选：${SUPPORTED_AGENTS.join(' / ')}）`);
@@ -1182,9 +2116,18 @@ export function unpackBundle({
     passphrase,
   });
 
-  const { bundle, replacements: path_replacements } = applyPathMapToBundle(rawBundle);
+  const effectiveConfig = buildEffectivePathMap(rawBundle, project_dir);
+  const { bundle, replacements: path_replacements } = applyPathMapToBundle(rawBundle, effectiveConfig);
   const git_check = checkGitConsistency(project_dir, bundle.git, { apply, apply_diff });
-  const import_result = performTargetImport({ bundle, target_agent, project_dir, apply });
+  const import_result = performTargetImport({
+    bundle,
+    target_agent,
+    project_dir,
+    apply,
+    git_check,
+    workspace_result: _workspace_result,
+    write_handoff,
+  });
 
   appendHistory({
     direction: _direction,
@@ -1205,19 +2148,125 @@ export function unpackBundle({
     signature_status,
     path_replacements,
     children_count: Array.isArray(bundle.children) ? bundle.children.length : 0,
+    ...(bundle.workspace ? { workspace: bundle.workspace } : {}),
     git_check,
     import_result,
     transcript_markdown: bundle.transcript_markdown,
   };
 }
 
-export async function receiveBundle({
-  url,
-  target_agent,
+export async function unpackBundleWithWorkspace({
+  bundle_path,
+  workspace_path = null,
+  target_agent = null,
   project_dir = null,
+  extract_dir = null,
+  overwrite = false,
   apply = false,
   apply_diff = false,
   passphrase = null,
+  write_handoff = true,
+  _direction = 'unpack',
+}) {
+  if (!bundle_path || !fs.existsSync(bundle_path)) {
+    throw new Error(`交接包文件不存在：${bundle_path}`);
+  }
+
+  const rawText = fs.readFileSync(bundle_path, 'utf8');
+  const { bundle: rawBundle } = decryptOrParseBundle(rawText, { passphrase });
+  const resolvedTargetAgent = target_agent || rawBundle.source_agent;
+  if (!SUPPORTED_AGENTS.includes(resolvedTargetAgent)) {
+    throw new Error(`不支持的目标 agent：${resolvedTargetAgent}（可选：${SUPPORTED_AGENTS.join(' / ')}）`);
+  }
+
+  let workspace_result = null;
+  const wsMeta = rawBundle.workspace || null;
+  const autoWs = companionWorkspacePath(bundle_path);
+  const candidates = [workspace_path, autoWs, wsMeta?.encrypted_archive_path].filter(Boolean);
+  const resolvedBlobPath = candidates.find((p) => fs.existsSync(p)) || null;
+
+  if (wsMeta || resolvedBlobPath) {
+    const destDir = extract_dir || project_dir;
+    if (!resolvedBlobPath) {
+      workspace_result = {
+        extracted: false,
+        available: false,
+        mode: wsMeta?.mode || null,
+        message: '会话包包含项目归档元数据，但未找到对应的 .project.shuttle.bin 文件（可传入 workspace_path 或 workspace_code）',
+      };
+    } else if (!apply || !destDir) {
+      workspace_result = {
+        extracted: false,
+        available: true,
+        mode: wsMeta?.mode || 'archive',
+        archive_path: resolvedBlobPath,
+        size_bytes: fs.statSync(resolvedBlobPath).size,
+        file_count: wsMeta?.file_count ?? null,
+        excluded_secrets: wsMeta?.excluded_secrets || [],
+        dependency_hints: wsMeta?.dependency_hints || [],
+        message: '项目包已就绪；如需解包请传入 apply: true 以及 extract_dir（或 project_dir）',
+      };
+    } else {
+      const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'shuttle-ws-dec-'));
+      try {
+        const tmpTarGz = path.join(tmpDir, 'workspace.tar.gz');
+        const dec = await decryptProjectFile({
+          inPath: resolvedBlobPath,
+          outPath: tmpTarGz,
+          passphrase,
+        });
+        const mode = wsMeta?.mode || dec.workspace_mode || 'archive';
+        const expectedSha = wsMeta?.sha256 || dec.plain_sha256 || null;
+        const extracted = extractProjectArchive({
+          archivePath: tmpTarGz,
+          targetDir: destDir,
+          mode,
+          overwrite: Boolean(overwrite),
+          expectedSha256: expectedSha,
+        });
+        workspace_result = {
+          extracted: true,
+          mode,
+          encryption_mode: dec.encryption_mode,
+          signature_status: dec.signature_status,
+          ...extracted,
+        };
+      } finally {
+        fs.rmSync(tmpDir, { recursive: true, force: true });
+      }
+    }
+  }
+
+  const effectiveProjectDir = project_dir || (workspace_result?.extracted ? workspace_result.extracted_dir : null);
+  const result = unpackBundle({
+    bundle_path,
+    target_agent: resolvedTargetAgent,
+    project_dir: effectiveProjectDir,
+    apply,
+    apply_diff,
+    passphrase,
+    write_handoff,
+    _direction,
+    _workspace_result: workspace_result,
+  });
+
+  return {
+    ...result,
+    ...(workspace_result ? { workspace_result } : {}),
+  };
+}
+
+export async function receiveBundle({
+  url,
+  workspace_url = null,
+  target_agent = null,
+  project_dir = null,
+  extract_dir = null,
+  overwrite = false,
+  apply = false,
+  apply_diff = false,
+  passphrase = null,
+  write_handoff = true,
 }) {
   if (!url) {
     throw new Error('请提供交接包下载 url');
@@ -1231,22 +2280,39 @@ export async function receiveBundle({
   if (!res.ok) {
     throw new Error(`下载交接包失败：HTTP ${res.status}（链接可能已失效或过期）`);
   }
+  const headerWsUrl = res.headers.get('x-shuttle-workspace-url');
   const text = await res.text();
   const stamp = new Date().toISOString().replace(/[:.]/g, '-');
-  const inboxPath = path.join(getInboxDir(), `${stamp}-received.shuttle.json`);
+  const baseName = `${stamp}-received`;
+  const inboxPath = path.join(getInboxDir(), `${baseName}.shuttle.json`);
   fs.writeFileSync(inboxPath, text, 'utf8');
 
-  const result = unpackBundle({
+  let wsInboxPath = null;
+  const effectiveWsUrl = workspace_url || headerWsUrl || null;
+  if (effectiveWsUrl) {
+    wsInboxPath = path.join(getInboxDir(), `${baseName}.project.shuttle.bin`);
+    const dl = await downloadFileStream(effectiveWsUrl, wsInboxPath);
+    if (!dl.ok) {
+      throw new Error(`下载项目包失败：HTTP ${dl.status}（链接可能已失效或过期）`);
+    }
+  }
+
+  const result = await unpackBundleWithWorkspace({
     bundle_path: inboxPath,
+    workspace_path: wsInboxPath,
     target_agent,
     project_dir,
+    extract_dir,
+    overwrite,
     apply,
     apply_diff,
     passphrase,
+    write_handoff,
     _direction: 'receive',
   });
   return {
     inbox_path: inboxPath,
+    ...(wsInboxPath ? { workspace_inbox_path: wsInboxPath } : {}),
     ...result,
   };
 }
@@ -1272,6 +2338,7 @@ export function getBundleContext({ bundle_path, passphrase = null }) {
     signature_status,
     path_replacements,
     children_count: Array.isArray(bundle.children) ? bundle.children.length : 0,
+    ...(bundle.workspace ? { workspace: bundle.workspace } : {}),
     transcript_markdown: bundle.transcript_markdown,
   };
 }
@@ -1294,12 +2361,13 @@ function saveQueue(items) {
   fs.writeFileSync(p, JSON.stringify(items, null, 2), 'utf8');
 }
 
-function enqueueOffline(bundle_path, relay_url, reason) {
+function enqueueOffline(bundle_path, relay_url, reason, workspace_path = null) {
   const queue = loadQueue();
   const id = crypto.randomBytes(6).toString('hex');
   const item = {
     id,
     bundle_path,
+    ...(workspace_path ? { workspace_path } : {}),
     relay_url,
     status: 'pending',
     last_error: reason,
@@ -1311,7 +2379,7 @@ function enqueueOffline(bundle_path, relay_url, reason) {
   return item;
 }
 
-export async function sendRelay({ bundle_path, relay_url, ttl_minutes }) {
+export async function sendRelay({ bundle_path, workspace_path = null, relay_url, ttl_minutes }) {
   if (!bundle_path || !fs.existsSync(bundle_path)) {
     throw new Error(`交接包文件不存在：${bundle_path}`);
   }
@@ -1329,6 +2397,18 @@ export async function sendRelay({ bundle_path, relay_url, ttl_minutes }) {
     throw new Error('安全策略拒绝：中转发送仅允许加密信封（shuttle_encrypted: 1），请先加密打包');
   }
 
+  const autoWs = companionWorkspacePath(bundle_path);
+  const resolvedWsPath = workspace_path || (autoWs && fs.existsSync(autoWs) ? autoWs : null);
+  if (resolvedWsPath) {
+    if (!fs.existsSync(resolvedWsPath)) {
+      throw new Error(`项目包文件不存在：${resolvedWsPath}`);
+    }
+    const { header } = readShp1Header(resolvedWsPath);
+    if (!header || header.shuttle_blob !== 1 || (header.mode !== 'x25519' && header.mode !== 'passphrase')) {
+      throw new Error('安全策略拒绝：项目包必须为已加密的 SHP1 流（x25519 / passphrase）才允许通过中转发送');
+    }
+  }
+
   const base = relay_url.replace(/\/+$/, '');
   const postUrl = new URL(`${base}/relay`);
   if (ttl_minutes !== undefined && ttl_minutes !== null) {
@@ -1343,7 +2423,7 @@ export async function sendRelay({ bundle_path, relay_url, ttl_minutes }) {
       body: content,
     });
   } catch (err) {
-    const queued = enqueueOffline(bundle_path, relay_url, err.message);
+    const queued = enqueueOffline(bundle_path, relay_url, err.message, resolvedWsPath);
     return {
       sent: false,
       queued: true,
@@ -1358,23 +2438,65 @@ export async function sendRelay({ bundle_path, relay_url, ttl_minutes }) {
   }
 
   const data = await res.json();
+  let workspace_code = null;
+  let workspace_expires_at = null;
+  let workspace_size_bytes = null;
+
+  if (resolvedWsPath) {
+    const blobUrl = new URL(`${base}/blob`);
+    if (ttl_minutes !== undefined && ttl_minutes !== null) {
+      blobUrl.searchParams.set('ttl_minutes', String(ttl_minutes));
+    }
+    let blobRes;
+    try {
+      blobRes = await uploadFileStream(blobUrl.toString(), resolvedWsPath);
+    } catch (err) {
+      const queued = enqueueOffline(bundle_path, relay_url, err.message, resolvedWsPath);
+      return {
+        sent: false,
+        queued: true,
+        queue_id: queued.id,
+        code: data.code,
+        message: `项目包上传失败（${err.message}），已加入离线队列等待重试`,
+      };
+    }
+    if (!blobRes.ok) {
+      throw new Error(`项目包中转上传失败：HTTP ${blobRes.status} ${blobRes.text}`);
+    }
+    const blobData = JSON.parse(blobRes.text);
+    workspace_code = blobData.code;
+    workspace_expires_at = blobData.expires_at;
+    workspace_size_bytes = blobData.size_bytes;
+  }
+
   return {
     sent: true,
     queued: false,
     code: data.code,
     expires_at: data.expires_at,
     relay_url: base,
+    ...(workspace_code
+      ? {
+          workspace_code,
+          workspace_expires_at,
+          workspace_size_bytes,
+        }
+      : {}),
   };
 }
 
 export async function fetchRelay({
   code,
+  workspace_code = null,
   relay_url,
-  target_agent,
+  target_agent = null,
   project_dir = null,
+  extract_dir = null,
+  overwrite = false,
   apply = false,
   apply_diff = false,
   passphrase = null,
+  write_handoff = true,
 }) {
   if (!code) throw new Error('请提供 8 位取件码 code');
   if (!relay_url) throw new Error('请提供 relay_url');
@@ -1392,20 +2514,36 @@ export async function fetchRelay({
   }
   const text = await res.text();
   const stamp = new Date().toISOString().replace(/[:.]/g, '-');
-  const inboxPath = path.join(getInboxDir(), `${stamp}-relay-${safeFileSegment(code)}.shuttle.json`);
+  const baseName = `${stamp}-relay-${safeFileSegment(code)}`;
+  const inboxPath = path.join(getInboxDir(), `${baseName}.shuttle.json`);
   fs.writeFileSync(inboxPath, text, 'utf8');
 
-  const result = unpackBundle({
+  let wsInboxPath = null;
+  if (workspace_code) {
+    const blobUrl = `${base}/blob/${encodeURIComponent(String(workspace_code).trim().toUpperCase())}`;
+    wsInboxPath = path.join(getInboxDir(), `${baseName}.project.shuttle.bin`);
+    const dl = await downloadFileStream(blobUrl, wsInboxPath);
+    if (!dl.ok) {
+      throw new Error(`项目包取件失败：HTTP ${dl.status}（取件码可能无效或已过期）`);
+    }
+  }
+
+  const result = await unpackBundleWithWorkspace({
     bundle_path: inboxPath,
+    workspace_path: wsInboxPath,
     target_agent,
     project_dir,
+    extract_dir,
+    overwrite,
     apply,
     apply_diff,
     passphrase,
+    write_handoff,
     _direction: 'receive',
   });
   return {
     inbox_path: inboxPath,
+    ...(wsInboxPath ? { workspace_inbox_path: wsInboxPath } : {}),
     ...result,
   };
 }
@@ -1438,10 +2576,17 @@ export async function manageOutbox({ action = 'list', id = null } = {}) {
       try {
         const res = await sendRelay({
           bundle_path: item.bundle_path,
+          workspace_path: item.workspace_path || null,
           relay_url: item.relay_url,
         });
         if (res.sent) {
-          results.push({ id: item.id, sent: true, code: res.code, expires_at: res.expires_at });
+          results.push({
+            id: item.id,
+            sent: true,
+            code: res.code,
+            expires_at: res.expires_at,
+            ...(res.workspace_code ? { workspace_code: res.workspace_code } : {}),
+          });
         } else {
           // remove duplicate queued item created by sendRelay
           const freshQueue = loadQueue();
@@ -1747,4 +2892,197 @@ export async function pairDevice({
 
   throw new Error(`不支持的配对操作：${action}（支持 create / accept / host / join）`);
 }
+
+// Unified workspace + conversation sync (one-step push & pull)
+export async function syncPush({
+  project_dir,
+  agent = null,
+  session_id = null,
+  session_file = null,
+  note = null,
+  transport = 'lan',
+  include_project = 'archive',
+  include_git = true,
+  exclude = [],
+  include_secrets = false,
+  respect_gitignore = true,
+  encrypt_to = null,
+  encrypt_to_contact = null,
+  passphrase = null,
+  summarize_old = false,
+  relay_url = null,
+  port = 0,
+  ttl_minutes = 30,
+} = {}) {
+  if (!project_dir || !fs.existsSync(project_dir) || !fs.statSync(project_dir).isDirectory()) {
+    throw new Error(`请选择有效的工作区目录 project_dir：${project_dir || '(空)'}`);
+  }
+  if (!['local', 'lan', 'relay'].includes(transport)) {
+    throw new Error(`不支持的 transport：${transport}（可选：local / lan / relay）`);
+  }
+  if (transport === 'relay' && !relay_url) {
+    throw new Error('transport="relay" 时必须提供 relay_url');
+  }
+
+  let selectedAgent = agent;
+  let selectedSessionId = session_id;
+  const requireProjectMatch = !session_id && !session_file;
+
+  if (!selectedAgent && !session_file) {
+    const { workspaces } = await listWorkspaces({ agent: 'all', project_dir, limit: 10 });
+    const match = workspaces.find((w) => w.project_dir && sameDir(w.project_dir, project_dir));
+    if (!match || !match.sessions || match.sessions.length === 0) {
+      throw new Error(`未在任何 Agent 中找到工作区「${project_dir}」关联的会话。请先调用 shuttle_workspaces 查看可用工作区，或显式指定 agent 与 session_file`);
+    }
+    const latest = match.sessions[0];
+    selectedAgent = latest.agent;
+    if (!selectedSessionId) selectedSessionId = latest.session_id;
+  } else if (!selectedAgent && session_file) {
+    selectedAgent = 'generic';
+  }
+
+  const packed = await packSession({
+    agent: selectedAgent,
+    session_id: selectedSessionId,
+    session_file,
+    project_dir,
+    note,
+    encrypt_to,
+    encrypt_to_contact,
+    passphrase,
+    summarize_old,
+    include_project,
+    include_git,
+    exclude,
+    include_secrets,
+    respect_gitignore,
+    _require_project_match: requireProjectMatch,
+  });
+
+  if (transport === 'local') {
+    return {
+      sync_mode: 'local',
+      selected_agent: packed.source_agent,
+      selected_session_id: packed.session_id,
+      project_dir: path.resolve(project_dir),
+      ...packed,
+      message: '已完成工作区与会话打包。接收端调用 shuttle_sync_pull(bundle_path=..., target_dir=...) 即可还原并直接导入对应 Agent。',
+    };
+  }
+
+  if (transport === 'lan') {
+    const served = await serveBundle({
+      bundle_path: packed.bundle_path,
+      workspace_path: packed.workspace?.encrypted_archive_path || null,
+      port,
+      ttl_minutes,
+    });
+    return {
+      sync_mode: 'lan',
+      selected_agent: packed.source_agent,
+      selected_session_id: packed.session_id,
+      project_dir: path.resolve(project_dir),
+      bundle_path: packed.bundle_path,
+      encryption_mode: packed.encryption_mode,
+      workspace: packed.workspace || null,
+      ...served,
+      message: '已开启工作区+会话一次性局域网同步。接收端只需调用 shuttle_sync_pull(url=..., target_dir=...) 即可自动拉取工作区、还原文件并导入对应 Agent。',
+    };
+  }
+
+  const relayed = await sendRelay({
+    bundle_path: packed.bundle_path,
+    workspace_path: packed.workspace?.encrypted_archive_path || null,
+    relay_url,
+    ttl_minutes,
+  });
+  return {
+    sync_mode: 'relay',
+    selected_agent: packed.source_agent,
+    selected_session_id: packed.session_id,
+    project_dir: path.resolve(project_dir),
+    bundle_path: packed.bundle_path,
+    encryption_mode: packed.encryption_mode,
+    workspace: packed.workspace || null,
+    ...relayed,
+    message: relayed.sent
+      ? '已将加密工作区与会话同步至中转站。接收端调用 shuttle_sync_pull(code=..., workspace_code=..., relay_url=..., target_dir=...) 即可还原并导入。'
+      : relayed.message,
+  };
+}
+
+export async function syncPull({
+  url = null,
+  workspace_url = null,
+  code = null,
+  workspace_code = null,
+  relay_url = null,
+  bundle_path = null,
+  workspace_path = null,
+  target_dir = null,
+  project_dir = null,
+  target_agent = null,
+  overwrite = false,
+  apply_diff = false,
+  passphrase = null,
+  write_handoff = true,
+} = {}) {
+  const destDir = target_dir || project_dir;
+  if (!destDir) {
+    throw new Error('请指定目标工作区目录 target_dir');
+  }
+
+  let res;
+  if (url) {
+    res = await receiveBundle({
+      url,
+      workspace_url,
+      target_agent,
+      project_dir: destDir,
+      extract_dir: destDir,
+      overwrite,
+      apply: true,
+      apply_diff,
+      passphrase,
+      write_handoff,
+    });
+  } else if (code) {
+    res = await fetchRelay({
+      code,
+      workspace_code,
+      relay_url,
+      target_agent,
+      project_dir: destDir,
+      extract_dir: destDir,
+      overwrite,
+      apply: true,
+      apply_diff,
+      passphrase,
+      write_handoff,
+    });
+  } else if (bundle_path) {
+    res = await unpackBundleWithWorkspace({
+      bundle_path,
+      workspace_path,
+      target_agent,
+      project_dir: destDir,
+      extract_dir: destDir,
+      overwrite,
+      apply: true,
+      apply_diff,
+      passphrase,
+      write_handoff,
+      _direction: 'receive',
+    });
+  } else {
+    throw new Error('请提供同步来源：url（局域网）、code + relay_url（中转）或 bundle_path（本地）');
+  }
+
+  return {
+    target_dir: path.resolve(destDir),
+    ...res,
+    dependency_hints: res.workspace_result?.dependency_hints || res.workspace?.dependency_hints || [],
+  };
+}
+
 

@@ -6,13 +6,16 @@ import {
   getBundleContext,
   getHistory,
   listSessions,
+  listWorkspaces,
   manageOutbox,
   packSession,
   pairDevice,
   receiveBundle,
   sendRelay,
   serveBundle,
-  unpackBundle,
+  syncPull,
+  syncPush,
+  unpackBundleWithWorkspace,
 } from './core.mjs';
 import { getPublicIdentity, manageContacts } from './crypto.mjs';
 
@@ -25,31 +28,101 @@ const PROTOCOL_VERSION = '2024-11-05';
 
 const TOOLS = [
   {
+    name: 'shuttle_workspaces',
+    description: '按工作区目录聚合本机各 Agent（OpenCode / Claude Code / Codex / DSH 等）的会话与 Git 状态，方便用户先选工作区再一键同步',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        agent: { type: 'string', enum: ['all', ...SUPPORTED_AGENTS], description: '可选：筛选特定 agent（默认 all）' },
+        project_dir: { type: 'string', description: '可选：仅查看指定工作区目录的会话' },
+        limit: { type: 'number', description: '可选：返回工作区数量上限（默认 50）' },
+      },
+    },
+  },
+  {
+    name: 'shuttle_sync_push',
+    description: '工作区+会话一键同步发送：自动匹配指定工作区最新会话（或指定 agent/session_id），连同整个项目（SHP1 加密归档/git-bundle）一并打包并通过局域网 QR、加密中转或本地产物发送',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        project_dir: { type: 'string', description: '必填：要同步的工作区目录' },
+        agent: { type: 'string', enum: SUPPORTED_AGENTS, description: '可选：指定源 agent（省略则自动选择该工作区最新会话所属 agent）' },
+        session_id: { type: 'string', description: '可选：指定 session ID（省略则自动选择该工作区最新会话）' },
+        session_file: { type: 'string', description: '可选：直接指定会话文件' },
+        note: { type: 'string', description: '可选：给接手方的留言' },
+        transport: { type: 'string', enum: ['lan', 'relay', 'local'], description: '可选：传输方式（默认 lan 一次性二维码；可选 relay / local）' },
+        include_project: { type: 'string', enum: ['archive', 'git-bundle', 'none'], description: '可选：项目打包模式（默认 archive）' },
+        include_git: { type: 'boolean', description: '可选：archive 模式下是否保留 .git/（默认 true）' },
+        exclude: { type: 'array', items: { type: 'string' }, description: '可选：额外忽略规则' },
+        include_secrets: { type: 'boolean', description: '可选：是否包含敏感文件（默认 false；开启时必须加密）' },
+        respect_gitignore: { type: 'boolean', description: '可选：是否遵循根目录 .gitignore（默认 true）' },
+        encrypt_to: { type: 'string', description: '可选：接收方 X25519 公钥' },
+        encrypt_to_contact: { type: 'string', description: '可选：已配对联系人名称' },
+        passphrase: { type: 'string', description: '可选：口令加密' },
+        summarize_old: { type: 'boolean', description: '可选：截断早期长 tool 输出' },
+        relay_url: { type: 'string', description: 'transport="relay" 时必填：中转服务器地址' },
+        port: { type: 'number', description: '可选：lan 监听端口' },
+        ttl_minutes: { type: 'number', description: '可选：链接/取件码有效期（分钟，默认 30）' },
+      },
+      required: ['project_dir'],
+    },
+  },
+  {
+    name: 'shuttle_sync_pull',
+    description: '工作区+会话一键同步接收并导入：从局域网 URL / 中转取件码 / 本地包拉取，自动验签解密、还原整个项目到 target_dir、自动绑定工作区路径映射并直接导入目标 Agent（跨 Agent 自动转换原生格式或写 .shuttle/handoff.md）',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        target_dir: { type: 'string', description: '目标工作区目录（解压项目并绑定导入的会话到此目录）' },
+        project_dir: { type: 'string', description: '可选：target_dir 的兼容别名' },
+        url: { type: 'string', description: '来源一：局域网一次性链接（自动跟随拉取项目流）' },
+        workspace_url: { type: 'string', description: '可选：显式指定项目流 URL' },
+        code: { type: 'string', description: '来源二：8 位中转会话取件码' },
+        workspace_code: { type: 'string', description: '可选：8 位中转项目取件码' },
+        relay_url: { type: 'string', description: '使用 code 时必填：中转服务器地址' },
+        bundle_path: { type: 'string', description: '来源三：本地交接包路径' },
+        workspace_path: { type: 'string', description: '可选：本地伴生 .project.shuttle.bin 路径' },
+        target_agent: { type: 'string', enum: SUPPORTED_AGENTS, description: '可选：目标 agent（默认与源会话相同）' },
+        overwrite: { type: 'boolean', description: '可选：target_dir 非空时是否允许覆盖解包（默认 false）' },
+        apply_diff: { type: 'boolean', description: '可选：若无项目包但含 git.diff，是否应用 diff（默认 false）' },
+        passphrase: { type: 'string', description: '可选：口令解密' },
+        write_handoff: { type: 'boolean', description: '可选：回退/说明模式下是否写入 .shuttle/handoff.md（默认 true）' },
+      },
+      required: ['target_dir'],
+    },
+  },
+  {
     name: 'shuttle_pack',
-    description: '打包指定 agent 的 session 为交接包并写入 ~/.shuttle/outbox/（支持公钥/联系人/口令端到端加密与 Ed25519 签名，>1MB 自动 gzip 压缩）',
+    description: '打包指定 agent 的 session 为交接包并写入 ~/.shuttle/outbox/（支持公钥/联系人/口令端到端加密与 Ed25519 签名、>1MB 自动 gzip 压缩、可选随包打包整个项目为独立 SHP1 加密流）',
     inputSchema: {
       type: 'object',
       properties: {
         agent: { type: 'string', enum: SUPPORTED_AGENTS, description: '源 agent 类型' },
         session_id: { type: 'string', description: '可选：session ID' },
         session_file: { type: 'string', description: '可选：直接指定 session 文件路径' },
-        project_dir: { type: 'string', description: '可选：项目目录（用于采集 git 状态与 diff）' },
+        project_dir: { type: 'string', description: '可选：项目目录（匹配工作区会话并采集 git 状态；启用 include_project 时必传）' },
         note: { type: 'string', description: '可选：给接手方的留言' },
         encrypt_to: { type: 'string', description: '可选：接收方 X25519 公钥（base64 SPKI DER）' },
         encrypt_to_contact: { type: 'string', description: '可选：本地联系人名称（优先从 contacts.json 解析公钥）' },
         passphrase: { type: 'string', description: '可选：口令加密模式' },
         summarize_old: { type: 'boolean', description: '可选：是否截断早期消息中的长 tool 输出' },
+        include_project: { type: 'string', enum: ['none', 'archive', 'git-bundle'], description: '可选：是否打包整个项目（默认 none；archive 通用 tar.gz，git-bundle 保留完整 Git 历史与工作区改动）' },
+        include_git: { type: 'boolean', description: '可选：archive 模式下是否保留 .git/ 目录（默认 true）' },
+        exclude: { type: 'array', items: { type: 'string' }, description: '可选：额外的项目忽略 glob 模式' },
+        include_secrets: { type: 'boolean', description: '可选：是否允许打包 .env/*.pem 等敏感文件（默认 false；开启时强制要求加密）' },
+        respect_gitignore: { type: 'boolean', description: '可选：archive 模式下是否遵循根目录 .gitignore（默认 true）' },
       },
       required: ['agent'],
     },
   },
   {
     name: 'shuttle_serve',
-    description: '为交接包启动局域网一次性 HTTP 下载链接（128-bit 令牌，下载一次即失效），同时返回 ASCII 二维码和 SVG data URL',
+    description: '为交接包（及伴生项目密文包）启动局域网一次性 HTTP 下载链接（128-bit 令牌，下载一次即失效），同时返回 ASCII 二维码和 SVG data URL',
     inputSchema: {
       type: 'object',
       properties: {
         bundle_path: { type: 'string', description: '交接包文件路径' },
+        workspace_path: { type: 'string', description: '可选：显式指定伴生 .project.shuttle.bin 路径（默认自动探测同目录同名文件）' },
         port: { type: 'number', description: '可选：监听端口（默认 0 随机端口）' },
         ttl_minutes: { type: 'number', description: '可选：有效期（分钟，默认 30）' },
       },
@@ -58,39 +131,47 @@ const TOOLS = [
   },
   {
     name: 'shuttle_receive',
-    description: '从一次性 URL 下载交接包到 ~/.shuttle/inbox/，验签、解密并按目标 agent 解包/导入',
+    description: '从一次性 URL 下载交接包（自动跟随下载伴生项目密文流）到 ~/.shuttle/inbox/，验签、解密并按目标 agent 解包/导入',
     inputSchema: {
       type: 'object',
       properties: {
         url: { type: 'string', description: '一次性下载链接' },
-        target_agent: { type: 'string', enum: SUPPORTED_AGENTS, description: '目标 agent 类型' },
-        project_dir: { type: 'string', description: '可选：本机项目目录（用于 git 一致性检查）' },
-        apply: { type: 'boolean', description: '可选：是否实际执行导入' },
+        workspace_url: { type: 'string', description: '可选：项目密文流下载链接（默认自动读取响应头 X-Shuttle-Workspace-Url）' },
+        target_agent: { type: 'string', enum: SUPPORTED_AGENTS, description: '可选：目标 agent 类型（默认与源会话相同）' },
+        project_dir: { type: 'string', description: '可选：本机项目目录（用于 git 一致性检查；未指定 extract_dir 时也作为解包目标）' },
+        extract_dir: { type: 'string', description: '可选：项目归档解包目标目录（默认拒绝覆盖非空目录）' },
+        overwrite: { type: 'boolean', description: '可选：目标目录非空时是否允许覆盖解包（默认 false）' },
+        apply: { type: 'boolean', description: '可选：是否实际执行导入及项目解包' },
         apply_diff: { type: 'boolean', description: '可选：是否在 apply=true 时同时 git apply 未提交 diff（默认 false）' },
         passphrase: { type: 'string', description: '可选：口令解密模式' },
+        write_handoff: { type: 'boolean', description: '可选：回退/说明模式下是否写入 .shuttle/handoff.md（默认 true）' },
       },
-      required: ['url', 'target_agent'],
+      required: ['url'],
     },
   },
   {
     name: 'shuttle_unpack',
-    description: '解包本地交接包（验签、解密、路径映射、git 一致性检查，可选导入目标 agent）',
+    description: '解包本地交接包及伴生项目密文流（验签、解密、自动路径映射、git 一致性检查、安全解包，可选导入目标 agent）',
     inputSchema: {
       type: 'object',
       properties: {
         bundle_path: { type: 'string', description: '本地交接包路径' },
-        target_agent: { type: 'string', enum: SUPPORTED_AGENTS, description: '目标 agent 类型' },
-        project_dir: { type: 'string', description: '可选：本机项目目录（用于 git 一致性检查）' },
-        apply: { type: 'boolean', description: '可选：是否实际执行导入' },
+        workspace_path: { type: 'string', description: '可选：显式指定 .project.shuttle.bin 路径' },
+        target_agent: { type: 'string', enum: SUPPORTED_AGENTS, description: '可选：目标 agent 类型（默认与源会话相同）' },
+        project_dir: { type: 'string', description: '可选：本机项目目录（用于 git 一致性检查；未指定 extract_dir 时也作为解包目标）' },
+        extract_dir: { type: 'string', description: '可选：项目归档解包目标目录' },
+        overwrite: { type: 'boolean', description: '可选：目标目录非空时是否允许覆盖解包（默认 false）' },
+        apply: { type: 'boolean', description: '可选：是否实际执行导入及项目解包' },
         apply_diff: { type: 'boolean', description: '可选：是否在 apply=true 时同时 git apply 未提交 diff（默认 false）' },
         passphrase: { type: 'string', description: '可选：口令解密模式' },
+        write_handoff: { type: 'boolean', description: '可选：回退/说明模式下是否写入 .shuttle/handoff.md（默认 true）' },
       },
-      required: ['bundle_path', 'target_agent'],
+      required: ['bundle_path'],
     },
   },
   {
     name: 'shuttle_context',
-    description: '返回交接包的归一化 markdown 对话上下文、留言、git 状态及验签结果',
+    description: '返回交接包的归一化 markdown 对话上下文、留言、git 状态、项目归档摘要及验签结果',
     inputSchema: {
       type: 'object',
       properties: {
@@ -112,13 +193,14 @@ const TOOLS = [
   },
   {
     name: 'shuttle_list',
-    description: '列出指定 agent 最近的 session',
+    description: '列出指定 agent（或全部 agent）最近的 session，含工作区路径、标题摘要、消息数与更新时间',
     inputSchema: {
       type: 'object',
       properties: {
-        agent: { type: 'string', enum: SUPPORTED_AGENTS, description: 'agent 类型' },
+        agent: { type: 'string', enum: ['all', ...SUPPORTED_AGENTS], description: '可选：agent 类型（默认 all）' },
+        project_dir: { type: 'string', description: '可选：仅列出指定工作区的会话' },
+        limit: { type: 'number', description: '可选：返回条数（默认 30）' },
       },
-      required: ['agent'],
     },
   },
   {
@@ -154,11 +236,12 @@ const TOOLS = [
   },
   {
     name: 'shuttle_send_relay',
-    description: '将已加密的交接包上传到中转服务器并返回 8 位一次性取件码；不可达时自动加入离线队列',
+    description: '将已加密的交接包（及伴生 SHP1 项目密文流）上传到中转服务器并返回一次性取件码；不可达时自动加入离线队列',
     inputSchema: {
       type: 'object',
       properties: {
         bundle_path: { type: 'string', description: '已加密交接包路径' },
+        workspace_path: { type: 'string', description: '可选：显式指定已加密 .project.shuttle.bin 路径（默认自动探测）' },
         relay_url: { type: 'string', description: '中转服务器地址（如 https://relay.example.com）' },
         ttl_minutes: { type: 'number', description: '可选：过期时间（分钟）' },
       },
@@ -167,19 +250,23 @@ const TOOLS = [
   },
   {
     name: 'shuttle_fetch_relay',
-    description: '通过 8 位取件码从中转服务器下载加密交接包并解包/导入',
+    description: '通过取件码从中转服务器下载加密交接包（及可选的项目密文流）并解包/导入',
     inputSchema: {
       type: 'object',
       properties: {
-        code: { type: 'string', description: '8 位取件码' },
+        code: { type: 'string', description: '8 位会话取件码' },
+        workspace_code: { type: 'string', description: '可选：8 位项目密文流取件码（由 shuttle_send_relay 返回）' },
         relay_url: { type: 'string', description: '中转服务器地址' },
-        target_agent: { type: 'string', enum: SUPPORTED_AGENTS, description: '目标 agent 类型' },
+        target_agent: { type: 'string', enum: SUPPORTED_AGENTS, description: '可选：目标 agent 类型（默认与源会话相同）' },
         project_dir: { type: 'string', description: '可选：本机项目目录' },
-        apply: { type: 'boolean', description: '可选：是否实际执行导入' },
+        extract_dir: { type: 'string', description: '可选：项目归档解包目标目录' },
+        overwrite: { type: 'boolean', description: '可选：目标目录非空时是否允许覆盖解包（默认 false）' },
+        apply: { type: 'boolean', description: '可选：是否实际执行导入及项目解包' },
         apply_diff: { type: 'boolean', description: '可选：是否在 apply=true 时应用未提交 diff' },
         passphrase: { type: 'string', description: '可选：口令解密模式' },
+        write_handoff: { type: 'boolean', description: '可选：回退/说明模式下是否写入 .shuttle/handoff.md（默认 true）' },
       },
-      required: ['code', 'relay_url', 'target_agent'],
+      required: ['code', 'relay_url'],
     },
   },
   {
@@ -209,6 +296,12 @@ const TOOLS = [
 
 async function callTool(name, args = {}) {
   switch (name) {
+    case 'shuttle_workspaces':
+      return await listWorkspaces(args);
+    case 'shuttle_sync_push':
+      return await syncPush(args);
+    case 'shuttle_sync_pull':
+      return await syncPull(args);
     case 'shuttle_pack':
       return await packSession(args);
     case 'shuttle_serve':
@@ -216,13 +309,13 @@ async function callTool(name, args = {}) {
     case 'shuttle_receive':
       return await receiveBundle(args);
     case 'shuttle_unpack':
-      return unpackBundle(args);
+      return await unpackBundleWithWorkspace(args);
     case 'shuttle_context':
       return getBundleContext(args);
     case 'shuttle_identity':
       return getPublicIdentity({ rotate: Boolean(args.rotate) });
     case 'shuttle_list':
-      return await listSessions(args.agent);
+      return await listSessions(args.agent || 'all', { project_dir: args.project_dir || null, limit: args.limit });
     case 'shuttle_contacts':
       return manageContacts(args);
     case 'shuttle_pair':

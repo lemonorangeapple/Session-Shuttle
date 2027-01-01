@@ -741,3 +741,281 @@ export function acceptPairingCode({ code, name = null } = {}) {
   };
 }
 
+// --- SHP1 binary streaming envelope for project archives ---
+export const SHP1_MAGIC = Buffer.from('SHP1', 'ascii');
+const SHP1_MAX_HEADER = 1024 * 1024; // 1 MB
+
+export function readShp1Header(filePath) {
+  const stat = fs.statSync(filePath);
+  if (stat.size < 8) {
+    throw new Error('无效的 SHP1 项目包：文件过短');
+  }
+  const fd = fs.openSync(filePath, 'r');
+  try {
+    const prefix = Buffer.alloc(8);
+    fs.readSync(fd, prefix, 0, 8, 0);
+    if (!prefix.subarray(0, 4).equals(SHP1_MAGIC)) {
+      throw new Error('无效的 SHP1 项目包：魔数不匹配');
+    }
+    const headerLen = prefix.readUInt32BE(4);
+    if (headerLen <= 0 || headerLen > SHP1_MAX_HEADER || 8 + headerLen > stat.size) {
+      throw new Error('无效的 SHP1 项目包：头部长度异常');
+    }
+    const headerBuf = Buffer.alloc(headerLen);
+    fs.readSync(fd, headerBuf, 0, headerLen, 8);
+    let header;
+    try {
+      header = JSON.parse(headerBuf.toString('utf8'));
+    } catch {
+      throw new Error('无效的 SHP1 项目包：头部不是合法 JSON');
+    }
+    return {
+      header,
+      bodyStart: 8 + headerLen,
+      fileSize: stat.size,
+    };
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+export async function encryptProjectFile({
+  inPath,
+  outPath,
+  encryptTo = null,
+  passphrase = null,
+  workspaceMode = 'archive',
+  plainSha256 = null,
+  plainSize = null,
+  senderIdentity = null,
+}) {
+  const identity = senderIdentity || getOrCreateIdentity().identity;
+  const stat = fs.statSync(inPath);
+  const actualSize = plainSize !== null ? plainSize : stat.size;
+  let sha256 = plainSha256;
+  if (!sha256) {
+    sha256 = await new Promise((resolve, reject) => {
+      const h = crypto.createHash('sha256');
+      const rs = fs.createReadStream(inPath);
+      rs.on('data', (c) => h.update(c));
+      rs.on('error', reject);
+      rs.on('end', () => resolve(h.digest('hex')));
+    });
+  }
+
+  let key = null;
+  let iv = null;
+  let coreHeader = {
+    shuttle_blob: 1,
+    mode: 'none',
+    workspace_mode: workspaceMode,
+    plain_sha256: sha256,
+    plain_size: actualSize,
+  };
+
+  if (encryptTo) {
+    const recipientPubKey = validatePublicKey(encryptTo, 'x25519');
+    const eph = crypto.generateKeyPairSync('x25519', {
+      publicKeyEncoding: { type: 'spki', format: 'der' },
+      privateKeyEncoding: { type: 'pkcs8', format: 'der' },
+    });
+    const ephPrivKey = crypto.createPrivateKey({ key: eph.privateKey, format: 'der', type: 'pkcs8' });
+    const shared = crypto.diffieHellman({ privateKey: ephPrivKey, publicKey: recipientPubKey });
+    const salt = crypto.randomBytes(16);
+    key = Buffer.from(crypto.hkdfSync('sha256', shared, salt, HKDF_INFO, 32));
+    iv = crypto.randomBytes(12);
+    coreHeader = {
+      ...coreHeader,
+      mode: 'x25519',
+      ephemeral_public_key: eph.publicKey.toString('base64'),
+      salt: salt.toString('base64'),
+      iv: iv.toString('base64'),
+    };
+  } else if (passphrase) {
+    const salt = crypto.randomBytes(16);
+    key = crypto.scryptSync(passphrase, salt, 32, SCRYPT_OPTIONS);
+    iv = crypto.randomBytes(12);
+    coreHeader = {
+      ...coreHeader,
+      mode: 'passphrase',
+      salt: salt.toString('base64'),
+      iv: iv.toString('base64'),
+    };
+  }
+
+  const sigFields = signPayloadBytes(Buffer.from(canonicalJson(coreHeader), 'utf8'), identity);
+  const fullHeader = { ...coreHeader, ...sigFields };
+  const headerBuf = Buffer.from(JSON.stringify(fullHeader), 'utf8');
+  const lenBuf = Buffer.alloc(4);
+  lenBuf.writeUInt32BE(headerBuf.length, 0);
+
+  ensureDir(path.dirname(outPath));
+  await new Promise((resolve, reject) => {
+    const out = fs.createWriteStream(outPath);
+    const inp = fs.createReadStream(inPath);
+    out.on('error', reject);
+    inp.on('error', reject);
+
+    out.write(SHP1_MAGIC);
+    out.write(lenBuf);
+    out.write(headerBuf);
+
+    if (key) {
+      const cipher = crypto.createCipheriv('aes-256-gcm', key, iv);
+      cipher.on('error', reject);
+      cipher.on('end', () => {
+        const tag = cipher.getAuthTag();
+        out.write(tag);
+        out.end();
+      });
+      out.on('finish', resolve);
+      inp.pipe(cipher).pipe(out, { end: false });
+    } else {
+      out.on('finish', resolve);
+      inp.pipe(out);
+    }
+  });
+
+  return {
+    blob_path: outPath,
+    encryption_mode: coreHeader.mode,
+    size_bytes: fs.statSync(outPath).size,
+    plain_sha256: sha256,
+  };
+}
+
+export async function decryptProjectFile({ inPath, outPath, passphrase = null }) {
+  const { header, bodyStart, fileSize } = readShp1Header(inPath);
+  if (!header || header.shuttle_blob !== 1) {
+    throw new Error('不支持的 SHP1 项目包版本');
+  }
+  const { sender_public_key, signature, ...coreHeader } = header;
+  const signature_status = verifySignature(
+    Buffer.from(canonicalJson(coreHeader), 'utf8'),
+    sender_public_key,
+    signature
+  );
+
+  let key = null;
+  let iv = null;
+  if (header.mode === 'x25519') {
+    const { identity } = getOrCreateIdentity();
+    try {
+      const privKey = crypto.createPrivateKey({
+        key: Buffer.from(identity.private_key, 'base64'),
+        format: 'der',
+        type: 'pkcs8',
+      });
+      const ephPub = validatePublicKey(header.ephemeral_public_key, 'x25519');
+      const shared = crypto.diffieHellman({ privateKey: privKey, publicKey: ephPub });
+      const salt = Buffer.from(header.salt, 'base64');
+      key = Buffer.from(crypto.hkdfSync('sha256', shared, salt, HKDF_INFO, 32));
+      iv = Buffer.from(header.iv, 'base64');
+    } catch {
+      throw new Error('解密失败：密钥或口令不匹配，或项目包已被篡改');
+    }
+  } else if (header.mode === 'passphrase') {
+    if (!passphrase) {
+      throw new Error('解密失败：此项目包使用口令加密，请提供 passphrase');
+    }
+    try {
+      const salt = Buffer.from(header.salt, 'base64');
+      key = crypto.scryptSync(passphrase, salt, 32, SCRYPT_OPTIONS);
+      iv = Buffer.from(header.iv, 'base64');
+    } catch {
+      throw new Error('解密失败：口令派生密钥失败');
+    }
+  } else if (header.mode !== 'none') {
+    throw new Error(`解密失败：不支持的项目包加密模式 ${header.mode}`);
+  }
+
+  ensureDir(path.dirname(outPath));
+  const hash = crypto.createHash('sha256');
+  try {
+    if (key) {
+      if (fileSize - bodyStart < 16) {
+        throw new Error('解密失败：密文不完整');
+      }
+      const tagStart = fileSize - 16;
+      const tag = Buffer.alloc(16);
+      const fd = fs.openSync(inPath, 'r');
+      try {
+        fs.readSync(fd, tag, 0, 16, tagStart);
+      } finally {
+        fs.closeSync(fd);
+      }
+      const decipher = crypto.createDecipheriv('aes-256-gcm', key, iv);
+      decipher.setAuthTag(tag);
+
+      await new Promise((resolve, reject) => {
+        const inp = fs.createReadStream(inPath, {
+          start: bodyStart,
+          end: tagStart > bodyStart ? tagStart - 1 : bodyStart - 1,
+        });
+        const out = fs.createWriteStream(outPath);
+        const fail = (err) => {
+          inp.destroy();
+          out.destroy();
+          reject(err);
+        };
+        inp.on('error', fail);
+        decipher.on('error', fail);
+        out.on('error', fail);
+        decipher.on('data', (chunk) => hash.update(chunk));
+        out.on('finish', resolve);
+        if (tagStart === bodyStart) {
+          inp.destroy();
+          try {
+            const finalChunk = decipher.final();
+            if (finalChunk.length) {
+              hash.update(finalChunk);
+              out.write(finalChunk);
+            }
+            out.end();
+          } catch (err) {
+            fail(err);
+          }
+        } else {
+          inp.pipe(decipher).pipe(out);
+        }
+      });
+    } else {
+      await new Promise((resolve, reject) => {
+        const inp = fs.createReadStream(inPath, { start: bodyStart });
+        const out = fs.createWriteStream(outPath);
+        inp.on('error', reject);
+        out.on('error', reject);
+        inp.on('data', (chunk) => hash.update(chunk));
+        out.on('finish', resolve);
+        inp.pipe(out);
+      });
+    }
+  } catch (err) {
+    try {
+      if (fs.existsSync(outPath)) fs.unlinkSync(outPath);
+    } catch {
+      // ignore
+    }
+    throw new Error('解密失败：密钥或口令不匹配，或项目包已被篡改');
+  }
+
+  const actualSha = hash.digest('hex');
+  if (header.plain_sha256 && actualSha !== header.plain_sha256) {
+    try {
+      if (fs.existsSync(outPath)) fs.unlinkSync(outPath);
+    } catch {
+      // ignore
+    }
+    throw new Error('校验和失败：解密后的项目包与签名哈希不一致');
+  }
+
+  return {
+    decrypted_path: outPath,
+    encryption_mode: header.mode,
+    workspace_mode: header.workspace_mode || 'archive',
+    plain_sha256: actualSha,
+    signature_status,
+  };
+}
+
+

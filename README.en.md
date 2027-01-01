@@ -164,24 +164,27 @@ args = ["/path/to/Session-Shuttle/session-shuttle/src/server.mjs"]
 ### 3. Self-Host the Relay (Optional, Cross-Network)
 
 ```bash
-node session-shuttle/src/relay.mjs --port 8787 --host 0.0.0.0 --ttl 1800
+node session-shuttle/src/relay.mjs --port 8787 --host 0.0.0.0 --ttl 1800 --store-dir /var/lib/shuttle-relay --blob-max-bytes 209715200
 ```
 
 ## MCP Tools Reference
 
 | Tool | Purpose | Key Parameters |
 |---|---|---|
-| `shuttle_pack` | Export, normalize, compress, sign, and encrypt a session bundle | `agent`, `session_id?`, `session_file?`, `project_dir?`, `note?`, `encrypt_to_contact?`, `encrypt_to?`, `passphrase?`, `summarize_old?` |
-| `shuttle_serve` | Start a one-time LAN HTTP server (128-bit token) and return ASCII/SVG QR codes | `bundle_path`, `port?`, `ttl_minutes?` |
-| `shuttle_receive` | Download from a one-time URL, verify signature, decrypt, and unpack/import | `url`, `target_agent`, `project_dir?`, `apply?`, `apply_diff?`, `passphrase?` |
-| `shuttle_unpack` | Unpack a local bundle with path mapping, git check, and optional import | `bundle_path`, `target_agent`, `project_dir?`, `apply?`, `apply_diff?`, `passphrase?` |
-| `shuttle_context` | Return normalized Markdown transcript, note, git state, and signature status | `bundle_path`, `passphrase?` |
+| `shuttle_workspaces` | Group local sessions across all agents by workspace directory with git status and title previews | `agent?`, `project_dir?`, `limit?` |
+| `shuttle_sync_push` | One-step workspace + matching session sync (packs `SHP1` archive/`git-bundle` + serves via LAN QR, relay, or local) | `project_dir`, `agent?`, `session_id?`, `transport?`, `include_project?`, `encrypt_to_contact?`, `relay_url?`, `passphrase?`, `note?` |
+| `shuttle_sync_pull` | One-step pull, decrypt, extract workspace into `target_dir`, auto-bind `cwd`/paths, and import directly into target agent | `target_dir`, `url?`, `code?`, `workspace_code?`, `relay_url?`, `bundle_path?`, `target_agent?`, `overwrite?`, `passphrase?`, `write_handoff?` |
+| `shuttle_pack` | Export, normalize, compress, sign, and encrypt a session bundle (optionally with an encrypted `SHP1` project archive or `git-bundle`) | `agent`, `session_id?`, `session_file?`, `project_dir?`, `note?`, `encrypt_to_contact?`, `encrypt_to?`, `passphrase?`, `summarize_old?`, `include_project?`, `include_git?`, `exclude?`, `include_secrets?`, `respect_gitignore?` |
+| `shuttle_serve` | Start a one-time LAN HTTP server (plus companion project stream) and return ASCII/SVG QR codes | `bundle_path`, `workspace_path?`, `port?`, `ttl_minutes?` |
+| `shuttle_receive` | Download from a one-time URL (auto-following the workspace stream), verify, decrypt, and import/extract | `url`, `workspace_url?`, `target_agent?`, `project_dir?`, `extract_dir?`, `overwrite?`, `apply?`, `apply_diff?`, `passphrase?`, `write_handoff?` |
+| `shuttle_unpack` | Unpack a local bundle and companion project blob with auto path mapping, git check, and safe extraction | `bundle_path`, `workspace_path?`, `target_agent?`, `project_dir?`, `extract_dir?`, `overwrite?`, `apply?`, `apply_diff?`, `passphrase?`, `write_handoff?` |
+| `shuttle_context` | Return normalized Markdown transcript, note, git state, workspace metadata, and signature status | `bundle_path`, `passphrase?` |
 | `shuttle_identity` | View or rotate (`rotate: true`) X25519 + Ed25519 keys and fingerprints | `rotate?` |
 | `shuttle_contacts` | Manage trusted device contacts (`add` / `list` / `remove`) | `action`, `name?`, `public_key?`, `sign_public_key?` |
 | `shuttle_pair` | Pair devices via code with no manual fingerprint check (`create`/`accept` offline `SS1-...`, `host`/`join` LAN mutual) | `action`, `code?`, `name?`, `url?`, `pair_code?`, `ttl_minutes?` |
-| `shuttle_list` | List recent local sessions for a given agent | `agent` |
-| `shuttle_send_relay` | Upload an encrypted envelope to a relay (or queue offline if unreachable) | `bundle_path`, `relay_url`, `ttl_minutes?` |
-| `shuttle_fetch_relay` | Fetch an encrypted envelope using an 8-char one-time pickup code | `code`, `relay_url`, `target_agent`, `project_dir?`, `apply?`, `apply_diff?`, `passphrase?` |
+| `shuttle_list` | List recent local sessions across one or all agents (with workspace, title, and message count) | `agent?`, `project_dir?`, `limit?` |
+| `shuttle_send_relay` | Upload an encrypted envelope (and companion `SHP1` project stream) to a relay or queue offline | `bundle_path`, `workspace_path?`, `relay_url`, `ttl_minutes?` |
+| `shuttle_fetch_relay` | Fetch an encrypted envelope (and optional project blob) using one-time pickup codes | `code`, `workspace_code?`, `relay_url`, `target_agent?`, `project_dir?`, `extract_dir?`, `overwrite?`, `apply?`, `apply_diff?`, `passphrase?`, `write_handoff?` |
 | `shuttle_outbox` | List, retry, or remove queued offline relay uploads | `action?`, `id?` |
 | `shuttle_history` | Inspect `~/.shuttle/history.jsonl` metadata (no secrets or plaintext) | `limit?`, `direction?`, `agent?` |
 

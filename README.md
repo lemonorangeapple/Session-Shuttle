@@ -306,21 +306,68 @@ node session-shuttle/src/relay.mjs --port 8787 --host 0.0.0.0 --ttl 1800
 
 ---
 
+### 进阶：工作区 + 会话一键整体同步（推荐）
+
+不再需要手工翻 session ID、手动配 `path_map`、再分步解包和导对话 —— 直接选定工作区，一步完成**整个项目 + 对应会话**的同步与导入：
+
+1. **查看可用工作区与会话**（`shuttle_workspaces`）：
+   ```json
+   { "agent": "all" }
+   ```
+   按 `project_dir` 聚合本机 OpenCode / Claude Code / Codex / DSH 等会话（含标题摘要、消息数、更新时间、Git 分支与 dirty 状态）。
+
+2. **发送端一键推送工作区与会话**（`shuttle_sync_push`）：
+   ```json
+   {
+     "project_dir": "C:\\Users\\dev\\my-repo",
+     "transport": "lan",
+     "include_project": "archive",
+     "encrypt_to_contact": "phone"
+   }
+   ```
+   - 自动匹配该工作区对应的最新会话（若工作区无会话则明确报错，绝不误发其他项目对话）。
+   - `include_project` 默认 `"archive"`（纯 JS 流式 `.tar.gz`，保留 `.git/`，排除 `node_modules/`、`dist/`、`.venv/`、`.gitignore` 与 `.env` 等敏感文件）；也可切为 `"git-bundle"`（保留完整 Git 历史与工作区改动）或 `"none"`（仅同步对话）。
+   - 伴生 `*.project.shuttle.bin` 采用 `SHP1` 二进制流式加密（AES-256-GCM + Ed25519 签名）。
+   - `transport` 支持 `"lan"`（单个二维码同时下发会话和项目流）、`"relay"`（走中转站并返回 `code` + `workspace_code`）与 `"local"`。
+
+3. **接收端一键拉取、还原并导入对应 Agent**（`shuttle_sync_pull`）：
+   ```json
+   {
+     "url": "<扫码得到的 url>",
+     "target_dir": "/home/dsh/my-repo",
+     "target_agent": "claude-code"
+   }
+   ```
+   自动完成：验签解密 → 解包整个项目到 `target_dir`（防路径穿越、非空默认不覆盖）→ **自动将原 `project_dir` 映射到 `target_dir`**（无需手工配置 `config.json`）→ 重写会话内 `cwd` 并直接导入目标 Agent：
+   - **同 Agent**：原生格式直接写回/导入（OpenCode 同步主+子会话并传 `--directory`）。
+   - **跨 Agent**：自动转换为 Claude Code JSONL / Codex rollout JSONL / OpenCode 导入 JSON（`mode: "converted_native"`，底层工具调用会扁平化为文本）。
+   - **无原生导入 / CLI 缺失（如 DSH 未配 `DSH_SHUTTLE_CLI`）**：自动写入持久化交接文档 `~/.shuttle/handoffs/...md` 与 `<target_dir>/.shuttle/handoff.md`（自动加入 `.git/info/exclude`，不污染 `git status`）。
+
+> 跨网络中转启动大文件磁盘流式存储：
+> ```bash
+> node session-shuttle/src/relay.mjs --port 8787 --store-dir /var/lib/shuttle-relay --blob-max-bytes 209715200
+> ```
+
+---
+
 ## MCP 工具速查
 
 | 工具名 | 作用 | 关键参数 |
 |---|---|---|
-| `shuttle_pack` | 导出、归一化、压缩、签名并加密会话交接包 | `agent`, `session_id?`, `session_file?`, `project_dir?`, `note?`, `encrypt_to_contact?`, `encrypt_to?`, `passphrase?`, `summarize_old?` |
-| `shuttle_serve` | 启动局域网一次性 HTTP 下载链接（128-bit 令牌）并返回 ASCII / SVG 二维码 | `bundle_path`, `port?`, `ttl_minutes?` |
-| `shuttle_receive` | 从一次性 URL 下载交接包，验签、解密并按目标 Agent 导入 | `url`, `target_agent`, `project_dir?`, `apply?`, `apply_diff?`, `passphrase?` |
-| `shuttle_unpack` | 解包本地交接包（路径映射、Git 检查、可选导入） | `bundle_path`, `target_agent`, `project_dir?`, `apply?`, `apply_diff?`, `passphrase?` |
-| `shuttle_context` | 返回归一化 Markdown 对话、留言、Git 状态及验签结果 | `bundle_path`, `passphrase?` |
+| `shuttle_workspaces` | 按工作区目录聚合本机各 Agent 的会话与 Git 状态 | `agent?`, `project_dir?`, `limit?` |
+| `shuttle_sync_push` | 工作区 + 会话一键同步发送（自动匹配会话并伴生 `SHP1` 项目加密流） | `project_dir`, `agent?`, `session_id?`, `transport?`, `include_project?`, `encrypt_to_contact?`, `relay_url?`, `passphrase?`, `note?` |
+| `shuttle_sync_pull` | 工作区 + 会话一键拉取、还原、自动路径绑定并导入目标 Agent | `target_dir`, `url?`, `code?`, `workspace_code?`, `relay_url?`, `bundle_path?`, `target_agent?`, `overwrite?`, `passphrase?`, `write_handoff?` |
+| `shuttle_pack` | 导出、归一化、压缩、签名并加密会话交接包（可选随包打包整个项目） | `agent`, `session_id?`, `session_file?`, `project_dir?`, `note?`, `encrypt_to_contact?`, `encrypt_to?`, `passphrase?`, `summarize_old?`, `include_project?`, `include_git?`, `exclude?`, `include_secrets?`, `respect_gitignore?` |
+| `shuttle_serve` | 启动局域网一次性 HTTP 下载链接（含伴生项目流）并返回 ASCII / SVG 二维码 | `bundle_path`, `workspace_path?`, `port?`, `ttl_minutes?` |
+| `shuttle_receive` | 从一次性 URL 下载交接包（自动跟随下载项目流），验签、解密并导入/解包 | `url`, `workspace_url?`, `target_agent?`, `project_dir?`, `extract_dir?`, `overwrite?`, `apply?`, `apply_diff?`, `passphrase?`, `write_handoff?` |
+| `shuttle_unpack` | 解包本地交接包及伴生项目密文流（自动路径映射、Git 检查、安全解包） | `bundle_path`, `workspace_path?`, `target_agent?`, `project_dir?`, `extract_dir?`, `overwrite?`, `apply?`, `apply_diff?`, `passphrase?`, `write_handoff?` |
+| `shuttle_context` | 返回归一化 Markdown 对话、留言、Git 状态、项目包摘要及验签结果 | `bundle_path`, `passphrase?` |
 | `shuttle_identity` | 查看本机公钥与指纹，或 `rotate: true` 轮换密钥并备份 | `rotate?` |
 | `shuttle_contacts` | 管理受信任设备联系人（`add` / `list` / `remove`） | `action`, `name?`, `public_key?`, `sign_public_key?` |
 | `shuttle_pair` | 用配对码快速建立信任，无需手动核对指纹（`create`/`accept` 离线 `SS1-...`；`host`/`join` 局域网双向配对） | `action`, `code?`, `name?`, `url?`, `pair_code?`, `ttl_minutes?` |
-| `shuttle_list` | 列出指定 Agent 最近的本地 session | `agent` |
-| `shuttle_send_relay` | 上传加密信封到中转服务（不可达时自动加入离线队列） | `bundle_path`, `relay_url`, `ttl_minutes?` |
-| `shuttle_fetch_relay` | 使用 8 位一次性取件码从中转服务取回并解包 | `code`, `relay_url`, `target_agent`, `project_dir?`, `apply?`, `apply_diff?`, `passphrase?` |
+| `shuttle_list` | 列出指定 Agent（默认 `all`）最近的本地 session（含工作区、标题与消息数） | `agent?`, `project_dir?`, `limit?` |
+| `shuttle_send_relay` | 上传加密信封（及伴生 `SHP1` 项目流）到中转服务（不可达时自动入离线队列） | `bundle_path`, `workspace_path?`, `relay_url`, `ttl_minutes?` |
+| `shuttle_fetch_relay` | 使用一次性取件码从中转服务取回会话（及可选项目流）并解包 | `code`, `workspace_code?`, `relay_url`, `target_agent?`, `project_dir?`, `extract_dir?`, `overwrite?`, `apply?`, `apply_diff?`, `passphrase?`, `write_handoff?` |
 | `shuttle_outbox` | 查看、重试或移除离线待发队列项 | `action?`, `id?` |
 | `shuttle_history` | 查询 `~/.shuttle/history.jsonl` 交接元数据 | `limit?`, `direction?`, `agent?` |
 
