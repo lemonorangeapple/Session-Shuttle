@@ -30,6 +30,25 @@ import {
   readShp1Header,
 } from './crypto.mjs';
 import { renderQrAscii, renderQrSvgDataUrl } from './qr.mjs';
+import {
+  buildDshV4Events,
+  importDshNativeV4,
+  listDshNativeSessions,
+  readDshNativeSession,
+} from './dsh_native.mjs';
+import {
+  appendCodexSessionIndex,
+  exportOpenCodeSqliteChildren,
+  findDshSqliteDb,
+  importDshSqlite,
+  importOpenCodeSqlite,
+  listCodexStateSqlite,
+  listDshSqliteSessions,
+  listOpenCodeSqliteSessions,
+  readDshSqliteSession,
+  readOpenCodeSqliteSession,
+  upsertCodexStateSqlite,
+} from './sql_store.mjs';
 
 export const SUPPORTED_AGENTS = [
   'opencode',
@@ -541,142 +560,8 @@ function getTableColumns(db, tableName) {
   return rows.map((r) => r.name);
 }
 
-export async function exportOpenCodeChildren(mainSessionId) {
-  if (!mainSessionId) {
-    return { children: [], note: '未提供主 session_id，跳过子会话树导出' };
-  }
-  const dbPath = getOpenCodeDbPath();
-  if (!fs.existsSync(dbPath)) {
-    return { children: [], note: `未找到 OpenCode SQLite 数据库（${dbPath}），降级为仅主 session` };
-  }
-
-  let sqlite;
-  try {
-    sqlite = await import('node:sqlite');
-  } catch {
-    return { children: [], note: '当前 Node 版本不支持 node:sqlite，降级为仅主 session' };
-  }
-
-  let db;
-  try {
-    db = new sqlite.DatabaseSync(dbPath, { readOnly: true });
-    const tables = db
-      .prepare("SELECT name FROM sqlite_master WHERE type = 'table'")
-      .all()
-      .map((r) => r.name);
-
-    const sessionTable = ['session_v2', 'session', 'sessions'].find((t) => tables.includes(t));
-    if (!sessionTable) {
-      return { children: [], note: `未识别 OpenCode session 表结构（现有表：${tables.join(', ')}），降级为仅主 session` };
-    }
-
-    const sessionCols = getTableColumns(db, sessionTable);
-    const idCol = ['id', 'session_id'].find((c) => sessionCols.includes(c));
-    const parentCol = ['parent_id', 'parentID', 'parent_session_id'].find((c) => sessionCols.includes(c));
-    if (!idCol || !parentCol) {
-      return { children: [], note: `表 ${sessionTable} 缺少 id/parent_id 字段，降级为仅主 session` };
-    }
-
-    const allRows = db.prepare(`SELECT * FROM ${sessionTable}`).all();
-    const byParent = new Map();
-    for (const row of allRows) {
-      const pid = row[parentCol];
-      if (!pid) continue;
-      if (!byParent.has(pid)) byParent.set(pid, []);
-      byParent.get(pid).push(row);
-    }
-
-    // BFS to collect all descendants
-    const descendants = [];
-    const visited = new Set([mainSessionId]);
-    const queue = [mainSessionId];
-    while (queue.length > 0) {
-      const current = queue.shift();
-      const kids = byParent.get(current) || [];
-      for (const kid of kids) {
-        const kidId = kid[idCol];
-        if (!kidId || visited.has(kidId)) continue;
-        visited.add(kidId);
-        descendants.push(kid);
-        queue.push(kidId);
-      }
-    }
-
-    if (descendants.length === 0) {
-      return { children: [], note: null };
-    }
-
-    const msgTable = ['session_message', 'message', 'messages'].find((t) => tables.includes(t));
-    const partTable = ['part', 'parts', 'message_part'].find((t) => tables.includes(t));
-    const msgCols = msgTable ? getTableColumns(db, msgTable) : [];
-    const msgSessionCol = ['session_id', 'sessionID'].find((c) => msgCols.includes(c));
-    const partCols = partTable ? getTableColumns(db, partTable) : [];
-    const partMsgCol = ['message_id', 'messageID'].find((c) => partCols.includes(c));
-
-    const children = [];
-    for (const childRow of descendants) {
-      const childId = childRow[idCol];
-      let raw = null;
-      try {
-        raw = execFileSync('opencode', ['session', 'export', childId], {
-          encoding: 'utf8',
-          maxBuffer: 20 * 1024 * 1024,
-          stdio: ['ignore', 'pipe', 'pipe'],
-        });
-      } catch {
-        // Reconstruct JSON from SQLite
-        const messages = [];
-        if (msgTable && msgSessionCol) {
-          const msgRows = db
-            .prepare(`SELECT * FROM ${msgTable} WHERE ${msgSessionCol} = ?`)
-            .all(childId);
-          for (const m of msgRows) {
-            let parsedData = m;
-            if (typeof m.data === 'string') {
-              try {
-                parsedData = { ...m, ...JSON.parse(m.data) };
-              } catch {
-                // keep as-is
-              }
-            }
-            const parts = [];
-            if (partTable && partMsgCol && m.id) {
-              const partRows = db
-                .prepare(`SELECT * FROM ${partTable} WHERE ${partMsgCol} = ?`)
-                .all(m.id);
-              for (const p of partRows) {
-                if (typeof p.data === 'string') {
-                  try {
-                    parts.push(JSON.parse(p.data));
-                    continue;
-                  } catch {
-                    // keep as-is
-                  }
-                }
-                parts.push(p);
-              }
-            }
-            messages.push({
-              info: parsedData,
-              ...(parts.length > 0 ? { parts } : {}),
-            });
-          }
-        }
-        raw = JSON.stringify({ info: childRow, messages });
-      }
-      children.push({ session_id: childId, raw });
-    }
-
-    return { children, note: null };
-  } catch (err) {
-    return { children: [], note: `读取 OpenCode SQLite 失败（${err.message}），降级为仅主 session` };
-  } finally {
-    try {
-      db?.close();
-    } catch {
-      // ignore
-    }
-  }
+export async function exportOpenCodeChildren(mainSessionId, { db_path = null } = {}) {
+  return exportOpenCodeSqliteChildren({ db_path, mainSessionId });
 }
 
 function normalizeDirKey(dirPath) {
@@ -881,79 +766,70 @@ function readOpenCodeSessionFromDb(db, tables, sessionRow, sessionCols) {
   return JSON.stringify({ info: sessionRow, messages });
 }
 
-async function listOpenCodeSessions({ project_dir = null, limit = 30 } = {}) {
-  const dbPath = getOpenCodeDbPath();
-  if (!fs.existsSync(dbPath)) {
-    return { sessions: [], note: `未找到 OpenCode 数据库（${dbPath}）` };
-  }
-  try {
-    const sqlite = await import('node:sqlite');
-    const db = new sqlite.DatabaseSync(dbPath, { readOnly: true });
-    try {
-      const tables = db
-        .prepare("SELECT name FROM sqlite_master WHERE type = 'table'")
-        .all()
-        .map((r) => r.name);
-      const sessionTable = ['session_v2', 'session', 'sessions'].find((t) => tables.includes(t));
-      if (!sessionTable) return { sessions: [], note: '未识别 OpenCode session 表' };
-      const cols = getTableColumns(db, sessionTable);
-      const idCol = ['id', 'session_id'].find((c) => cols.includes(c));
-      const parentCol = ['parent_id', 'parentID', 'parent_session_id'].find((c) => cols.includes(c));
-      const dirCol = ['directory', 'cwd', 'project_dir', 'path'].find((c) => cols.includes(c));
-      const updatedCol = ['time_updated', 'updated_at', 'time_created', 'created_at'].find((c) => cols.includes(c));
-      if (!idCol) return { sessions: [], note: `表 ${sessionTable} 缺少 id 字段` };
-
-      const rows = db.prepare(`SELECT * FROM ${sessionTable}`).all();
-      const childCounts = new Map();
-      if (parentCol) {
-        for (const r of rows) {
-          const pid = r[parentCol];
-          if (pid) childCounts.set(pid, (childCounts.get(pid) || 0) + 1);
-        }
-      }
-
-      let sessions = rows.map((r) => {
-        const sid = r[idCol];
-        const rawUpdated = updatedCol ? r[updatedCol] : null;
-        let updated_at = null;
-        if (typeof rawUpdated === 'number') {
-          updated_at = new Date(rawUpdated > 1e12 ? rawUpdated : rawUpdated * 1000).toISOString();
-        } else if (typeof rawUpdated === 'string' && rawUpdated) {
-          const d = new Date(rawUpdated);
-          updated_at = Number.isNaN(d.getTime()) ? null : d.toISOString();
-        }
-        return {
-          agent: 'opencode',
-          session_id: sid,
-          parent_id: parentCol ? r[parentCol] || null : null,
-          child_count: childCounts.get(sid) || 0,
-          project_dir: dirCol ? r[dirCol] || null : null,
-          title: r.title || null,
-          updated_at,
-        };
-      });
-
-      if (project_dir) {
-        sessions = sessions.filter((s) => s.project_dir && sameDir(s.project_dir, project_dir));
-      }
-      sessions.sort((a, b) => String(b.updated_at || '').localeCompare(String(a.updated_at || '')));
-      return { sessions: sessions.slice(0, limit) };
-    } finally {
-      db.close();
-    }
-  } catch (err) {
-    return { sessions: [], note: `读取失败：${err.message}` };
-  }
+async function listOpenCodeSessions({ db_path = null, project_dir = null, limit = 30 } = {}) {
+  const res = listOpenCodeSqliteSessions({ db_path, project_dir, limit });
+  return { sessions: res.sessions, projects: res.projects || [], ...(res.note ? { note: res.note } : {}) };
 }
 
-export async function listSessions(agent = 'all', { project_dir = null, limit = 30 } = {}) {
+function enrichCodexSessions(sessions, codexHome, db_path = null) {
+  const { threads } = listCodexStateSqlite({ codexHome, db_path });
+  const indexMap = new Map();
+  const idxFile = path.join(codexHome, 'session_index.jsonl');
+  if (fs.existsSync(idxFile)) {
+    try {
+      for (const rawLine of fs.readFileSync(idxFile, 'utf8').split('\n')) {
+        const line = rawLine.trim();
+        if (!line) continue;
+        try {
+          const obj = JSON.parse(line);
+          if (obj.id && obj.thread_name) indexMap.set(obj.id, obj.thread_name);
+        } catch {
+          // ignore
+        }
+      }
+    } catch {
+      // ignore
+    }
+  }
+  const threadMap = new Map(threads.map((t) => [t.id, t]));
+  const seen = new Set();
+  const out = sessions.map((s) => {
+    seen.add(s.session_id);
+    const t = threadMap.get(s.session_id);
+    const idxTitle = indexMap.get(s.session_id);
+    return {
+      ...s,
+      project_dir: s.project_dir || t?.cwd || null,
+      title: idxTitle || t?.title || s.title || null,
+      updated_at: s.updated_at || t?.updated_at || null,
+      storage_backend: t ? 'codex:rollout+sqlite' : 'codex:rollout',
+    };
+  });
+  for (const t of threads) {
+    if (seen.has(t.id)) continue;
+    out.push({
+      agent: 'codex',
+      session_id: t.id,
+      path: t.rollout_path && fs.existsSync(t.rollout_path) ? t.rollout_path : null,
+      project_dir: t.cwd || null,
+      title: indexMap.get(t.id) || t.title || null,
+      message_count: 0,
+      size_bytes: 0,
+      updated_at: t.updated_at || null,
+      storage_backend: 'codex:sqlite',
+    });
+  }
+  return out;
+}
+
+export async function listSessions(agent = 'all', { project_dir = null, limit = 30, db_path = null } = {}) {
   const max = Number.isFinite(Number(limit)) && Number(limit) > 0 ? Math.floor(Number(limit)) : 30;
   if (agent === 'all') {
     const allSessions = [];
     const notes = {};
     for (const ag of SUPPORTED_AGENTS) {
       if (ag === 'generic') continue;
-      const res = await listSessions(ag, { project_dir, limit: max });
+      const res = await listSessions(ag, { project_dir, limit: max, db_path: null });
       allSessions.push(...res.sessions);
       if (res.note) notes[ag] = res.note;
     }
@@ -970,8 +846,20 @@ export async function listSessions(agent = 'all', { project_dir = null, limit = 
   }
 
   if (agent === 'opencode') {
-    const res = await listOpenCodeSessions({ project_dir, limit: max });
+    const res = await listOpenCodeSessions({ db_path, project_dir, limit: max });
     return { agent, ...res };
+  }
+
+  if (agent === 'dsh') {
+    const dshHome = getDshHome();
+    const native = listDshNativeSessions({ dshHome, project_dir, limit: Math.max(max, 100) }).sessions;
+    const sqlRes = listDshSqliteSessions({ dshHome, db_path, project_dir }).sessions;
+    const byId = new Map();
+    for (const s of [...native, ...sqlRes]) {
+      if (!byId.has(s.session_id)) byId.set(s.session_id, s);
+    }
+    const merged = Array.from(byId.values()).sort((a, b) => String(b.updated_at || '').localeCompare(String(a.updated_at || '')));
+    return { agent, sessions: merged.slice(0, max) };
   }
 
   const spec = getAgentSessionSourceSpec(agent);
@@ -980,23 +868,35 @@ export async function listSessions(agent = 'all', { project_dir = null, limit = 
   }
 
   const files = findFilesRecursive(spec.dir, spec.pred).sort((a, b) => b.mtimeMs - a.mtimeMs);
-  let sessions = files.slice(0, Math.max(max * 3, 60)).map((f) => parseSessionFileMeta(f.path, agent));
+  let sessions = files.slice(0, Math.max(max * 3, 200)).map((f) => {
+    const meta = parseSessionFileMeta(f.path, agent);
+    // Mark Claude Code subagent transcripts so they don't bloat top-level workspaces
+    if (agent === 'claude-code' && f.path.split(path.sep).includes('subagents')) {
+      meta.parent_id = meta.parent_id || 'subagent';
+    }
+    return meta;
+  });
+  if (agent === 'codex') {
+    sessions = enrichCodexSessions(sessions, getCodexHome(), db_path);
+  }
   if (project_dir) {
     sessions = sessions.filter((s) => s.project_dir && sameDir(s.project_dir, project_dir));
   }
+  sessions.sort((a, b) => String(b.updated_at || '').localeCompare(String(a.updated_at || '')));
   return {
     agent,
     sessions: sessions.slice(0, max),
   };
 }
 
-export async function listWorkspaces({ agent = 'all', project_dir = null, limit = 50 } = {}) {
-  const { sessions, notes } = await listSessions(agent, { project_dir, limit: Math.max(Number(limit) || 50, 50) });
+export async function listWorkspaces({ agent = 'all', project_dir = null, limit = 50, db_path = null } = {}) {
+  const perAgentCap = 1000;
+  const { sessions, notes } = await listSessions(agent, { project_dir, limit: perAgentCap, db_path });
   const grouped = new Map();
 
   for (const s of sessions) {
-    // Skip child sub-sessions at top level of workspace listing
-    if (s.parent_id) continue;
+    // Count child sub-sessions without letting them appear as top-level conversations
+    const isChild = Boolean(s.parent_id);
     const key = s.project_dir ? normalizeDirKey(s.project_dir) : '__unbound__';
     if (!grouped.has(key)) {
       const wsDir = s.project_dir || null;
@@ -1008,13 +908,20 @@ export async function listWorkspaces({ agent = 'all', project_dir = null, limit 
         git_branch: git?.branch || null,
         git_dirty: git ? git.dirty : null,
         agents: new Set(),
+        storage_backends: new Set(),
         session_count: 0,
+        child_session_count: 0,
         latest_updated_at: null,
         sessions: [],
       });
     }
     const entry = grouped.get(key);
     entry.agents.add(s.agent);
+    if (s.storage_backend) entry.storage_backends.add(s.storage_backend);
+    if (isChild) {
+      entry.child_session_count += 1;
+      continue;
+    }
     entry.session_count += 1;
     if (s.updated_at && (!entry.latest_updated_at || s.updated_at > entry.latest_updated_at)) {
       entry.latest_updated_at = s.updated_at;
@@ -1026,6 +933,7 @@ export async function listWorkspaces({ agent = 'all', project_dir = null, limit 
     .map((w) => ({
       ...w,
       agents: Array.from(w.agents),
+      storage_backends: Array.from(w.storage_backends),
       sessions: w.sessions.sort((a, b) => String(b.updated_at || '').localeCompare(String(a.updated_at || ''))),
     }))
     .sort((a, b) => String(b.latest_updated_at || '').localeCompare(String(a.latest_updated_at || '')))
@@ -1037,63 +945,11 @@ export async function listWorkspaces({ agent = 'all', project_dir = null, limit 
   };
 }
 
-async function resolveOpenCodeFromSqlite(session_id, project_dir, requireProjectMatch) {
-  const dbPath = getOpenCodeDbPath();
-  if (!fs.existsSync(dbPath)) return null;
-  let sqlite;
-  try {
-    sqlite = await import('node:sqlite');
-  } catch {
-    return null;
-  }
-  const db = new sqlite.DatabaseSync(dbPath, { readOnly: true });
-  try {
-    const tables = db
-      .prepare("SELECT name FROM sqlite_master WHERE type = 'table'")
-      .all()
-      .map((r) => r.name);
-    const sessionTable = ['session_v2', 'session', 'sessions'].find((t) => tables.includes(t));
-    if (!sessionTable) return null;
-    const cols = getTableColumns(db, sessionTable);
-    const idCol = ['id', 'session_id'].find((c) => cols.includes(c));
-    const parentCol = ['parent_id', 'parentID', 'parent_session_id'].find((c) => cols.includes(c));
-    const dirCol = ['directory', 'cwd', 'project_dir', 'path'].find((c) => cols.includes(c));
-    const updatedCol = ['time_updated', 'updated_at', 'time_created', 'created_at'].find((c) => cols.includes(c));
-    if (!idCol) return null;
-
-    let rows = db.prepare(`SELECT * FROM ${sessionTable}`).all();
-    // Prefer root sessions when selecting automatically
-    let row = null;
-    if (session_id) {
-      row = rows.find((r) => r[idCol] === session_id) || null;
-    } else {
-      let candidates = parentCol ? rows.filter((r) => !r[parentCol]) : rows;
-      if (candidates.length === 0) candidates = rows;
-      if (project_dir && dirCol) {
-        const matched = candidates.filter((r) => r[dirCol] && sameDir(r[dirCol], project_dir));
-        if (matched.length > 0) candidates = matched;
-        else if (requireProjectMatch) return null;
-      }
-      if (updatedCol) {
-        candidates = candidates.slice().sort((a, b) => String(b[updatedCol] || '').localeCompare(String(a[updatedCol] || '')));
-      }
-      row = candidates[0] || null;
-    }
-    if (!row) return null;
-    const raw = readOpenCodeSessionFromDb(db, tables, row, cols);
-    return {
-      raw,
-      rawFormat: 'json',
-      source: `sqlite:${dbPath}#${row[idCol]}`,
-      sessionId: row[idCol],
-      detectedProjectDir: dirCol ? row[dirCol] || null : null,
-    };
-  } finally {
-    db.close();
-  }
+async function resolveOpenCodeFromSqlite(session_id, project_dir, requireProjectMatch, db_path = null) {
+  return readOpenCodeSqliteSession({ db_path, session_id, project_dir, requireProjectMatch });
 }
 
-async function resolveSessionSource(agent, session_id, session_file, project_dir = null, { requireProjectMatch = false } = {}) {
+async function resolveSessionSource(agent, session_id, session_file, project_dir = null, { requireProjectMatch = false, db_path = null } = {}) {
   if (session_file) {
     if (!fs.existsSync(session_file)) {
       throw new Error(`指定的会话文件不存在：${session_file}`);
@@ -1107,7 +963,7 @@ async function resolveSessionSource(agent, session_id, session_file, project_dir
 
   if (agent === 'opencode') {
     const args2x = session_id ? ['session', 'export', session_id] : ['session', 'export'];
-    if (!project_dir || session_id) {
+    if (!db_path && (!project_dir || session_id)) {
       try {
         const raw = execFileSync('opencode', args2x, {
           encoding: 'utf8',
@@ -1129,7 +985,7 @@ async function resolveSessionSource(agent, session_id, session_file, project_dir
       }
     }
 
-    const fromDb = await resolveOpenCodeFromSqlite(session_id, project_dir, requireProjectMatch);
+    const fromDb = await resolveOpenCodeFromSqlite(session_id, project_dir, requireProjectMatch, db_path);
     if (fromDb) return fromDb;
 
     if (requireProjectMatch && project_dir) {
@@ -1146,6 +1002,17 @@ async function resolveSessionSource(agent, session_id, session_file, project_dir
       return { raw, rawFormat: 'json', source: `opencode ${args1x.join(' ')}`, sessionId: session_id || null, detectedProjectDir: null };
     } catch {
       throw new Error('无法调用 opencode session export 且未在 SQLite 数据库找到匹配会话，请确认 OpenCode 已安装或改用 session_file 指定导出的 JSON 文件');
+    }
+  }
+
+  if (agent === 'dsh') {
+    const dshHome = getDshHome();
+    const fromSql = readDshSqliteSession({ dshHome, db_path, session_id, project_dir, requireProjectMatch });
+    if (fromSql) return fromSql;
+    const fromNative = readDshNativeSession({ dshHome, session_id, project_dir, requireProjectMatch });
+    if (fromNative) return fromNative;
+    if (requireProjectMatch && project_dir) {
+      throw new Error(`未在 DSH 中找到工作区「${project_dir}」对应的会话`);
     }
   }
 
@@ -1302,6 +1169,7 @@ export async function packSession({
   session_id = null,
   session_file = null,
   project_dir = null,
+  db_path = null,
   note = null,
   encrypt_to = null,
   encrypt_to_contact = null,
@@ -1341,7 +1209,7 @@ export async function packSession({
     session_id,
     session_file,
     project_dir,
-    { requireProjectMatch: _require_project_match }
+    { requireProjectMatch: _require_project_match, db_path }
   );
   const resolvedProjectDir = project_dir || detectedProjectDir || null;
   const git = collectGitInfo(resolvedProjectDir);
@@ -1350,7 +1218,7 @@ export async function packSession({
   let children = [];
   let children_note = null;
   if (agent === 'opencode') {
-    const childResult = await exportOpenCodeChildren(sessionId);
+    const childResult = await exportOpenCodeChildren(sessionId, { db_path });
     children = childResult.children || [];
     children_note = childResult.note || null;
   }
@@ -1637,16 +1505,23 @@ function extractNormalizedMessages(bundle) {
       const list = Array.isArray(data?.messages) ? data.messages : Array.isArray(data) ? data : [];
       for (const msg of list) {
         if (!msg || typeof msg !== 'object') continue;
-        const role = msg.info?.role || msg.role || 'user';
-        const text = Array.isArray(msg.parts)
-          ? formatOpenCodeParts(msg.parts, false)
-          : msg.content !== undefined
-            ? formatGenericContent(msg.content, false)
-            : typeof msg.text === 'string'
-              ? msg.text
-              : '';
+        const role = msg.info?.role || msg.info?.type || msg.role || msg.type || 'user';
+        if (role === 'idle' || String(role).endsWith('-switched')) continue;
+        let text = '';
+        if (Array.isArray(msg.parts)) {
+          text = formatOpenCodeParts(msg.parts, false);
+        } else if (Array.isArray(msg.info?.content)) {
+          text = formatGenericContent(msg.info.content, false);
+        } else if (msg.content !== undefined) {
+          text = formatGenericContent(msg.content, false);
+        } else if (typeof msg.info?.text === 'string') {
+          text = msg.info.text;
+        } else if (typeof msg.text === 'string') {
+          text = msg.text;
+        }
         if (text.trim()) {
-          out.push({ role: role === 'assistant' ? 'assistant' : 'user', text: text.trim() });
+          const normRole = role === 'assistant' ? 'assistant' : role === 'system' ? 'system' : 'user';
+          out.push({ role: normRole, text: text.trim() });
         }
       }
     } catch {
@@ -1658,6 +1533,25 @@ function extractNormalizedMessages(bundle) {
       if (!line) continue;
       try {
         const item = JSON.parse(line);
+        // DSH v4 event log rows
+        if (item.type === 'user/message') {
+          const c = item.data?.content ?? item.data?.message?.content;
+          const text = c !== undefined ? formatGenericContent(c, false) : (typeof item.data?.text === 'string' ? item.data.text : '');
+          if (text.trim()) out.push({ role: 'user', text: text.trim() });
+          continue;
+        }
+        if (item.type === 'assistant/message') {
+          const c = item.data?.message?.content ?? item.data?.content;
+          const text = c !== undefined ? formatGenericContent(c, false) : (typeof item.data?.text === 'string' ? item.data.text : '');
+          if (text.trim()) out.push({ role: 'assistant', text: text.trim() });
+          continue;
+        }
+        if (item.type === 'system/message') {
+          const c = item.data?.content ?? item.data?.message?.content;
+          const text = c !== undefined ? formatGenericContent(c, false) : '';
+          if (text.trim()) out.push({ role: 'system', text: text.trim() });
+          continue;
+        }
         const inner = item.message || item.payload || item;
         const role = inner.role || item.role || item.type;
         if (role !== 'user' && role !== 'assistant' && role !== 'system') continue;
@@ -1665,7 +1559,7 @@ function extractNormalizedMessages(bundle) {
         if (inner.content !== undefined) text = formatGenericContent(inner.content, false);
         else if (typeof inner.text === 'string') text = inner.text;
         if (text.trim()) {
-          out.push({ role: role === 'assistant' ? 'assistant' : 'user', text: text.trim() });
+          out.push({ role, text: text.trim() });
         }
       } catch {
         // skip invalid line
@@ -1678,7 +1572,8 @@ function extractNormalizedMessages(bundle) {
     for (const sec of sections) {
       const m = sec.match(/^###\s+([^\n]+)\n+([\s\S]*)$/);
       if (!m) continue;
-      const role = m[1].trim().toLowerCase() === 'assistant' ? 'assistant' : 'user';
+      const rawRole = m[1].trim().toLowerCase();
+      const role = rawRole === 'assistant' ? 'assistant' : rawRole === 'system' ? 'system' : 'user';
       const text = m[2].trim();
       if (text) out.push({ role, text });
     }
@@ -1911,7 +1806,7 @@ function buildEffectivePathMap(rawBundle, projectDir) {
   return { ...config, path_map: baseMap };
 }
 
-function performTargetImport({ bundle, target_agent, project_dir, apply, git_check = null, workspace_result = null, write_handoff = true }) {
+function performTargetImport({ bundle, target_agent, project_dir, db_path = null, apply, git_check = null, workspace_result = null, write_handoff = false }) {
   const warnings = [];
   if (!apply) {
     return {
@@ -1927,6 +1822,29 @@ function performTargetImport({ bundle, target_agent, project_dir, apply, git_che
   const isCrossAgent = bundle.source_agent !== target_agent;
 
   if (target_agent === 'opencode') {
+    // 1. Primary path: Direct SQLite import (V2 / V1 schema-probed, project-aligned, child-tree preserved)
+    const sqlRes = importOpenCodeSqlite({
+      bundle,
+      targetProject,
+      db_path,
+      extractMessages: extractNormalizedMessages,
+    });
+    if (sqlRes.imported) {
+      return sqlRes;
+    }
+    if (sqlRes.reason === 'unknown_schema' || sqlRes.reason === 'sqlite_write_failed') {
+      const handoff = writeHandoffFiles({ bundle, targetProject, git_check, workspace_result, write_handoff });
+      return {
+        ...sqlRes,
+        ...handoff,
+        warnings,
+      };
+    }
+    if (sqlRes.message) {
+      warnings.push(sqlRes.message);
+    }
+
+    // 2. Secondary path: OpenCode CLI import if DB not found or node:sqlite unavailable
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'shuttle-opencode-'));
     try {
       const mainFile = path.join(tmpDir, 'main.json');
@@ -1966,10 +1884,12 @@ function performTargetImport({ bundle, target_agent, project_dir, apply, git_che
         const handoff = writeHandoffFiles({ bundle, targetProject, git_check, workspace_result, write_handoff });
         return {
           imported: false,
-          mode: 'fallback_markdown',
+          mode: write_handoff ? 'fallback_markdown' : 'error',
           workspace_dir: targetProject,
           ...handoff,
-          message: `OpenCode 原生导入失败（${err.message}），已写入交接文件供续聊`,
+          message: write_handoff
+            ? `OpenCode 导入失败（${err.message}），已按请求写入交接文档`
+            : `OpenCode 导入失败（${err.message}）。请确认 opencode.db 存在（或传入 db_path），或使用 Node >= 22。`,
           warnings,
         };
       }
@@ -2004,11 +1924,12 @@ function performTargetImport({ bundle, target_agent, project_dir, apply, git_che
   }
 
   if (target_agent === 'codex') {
+    const codexHome = getCodexHome();
     const now = new Date();
     const yyyy = String(now.getUTCFullYear());
     const mm = String(now.getUTCMonth() + 1).padStart(2, '0');
     const dd = String(now.getUTCDate()).padStart(2, '0');
-    const destDir = path.join(getCodexHome(), 'sessions', yyyy, mm, dd);
+    const destDir = path.join(codexHome, 'sessions', yyyy, mm, dd);
     ensureDir(destDir);
     const stamp = now.toISOString().replace(/[:.]/g, '-');
     const destFile = path.join(destDir, `rollout-${stamp}-${sid}.jsonl`);
@@ -2017,78 +1938,143 @@ function performTargetImport({ bundle, target_agent, project_dir, apply, git_che
       ? rewriteCodexJsonl(bundle.raw, targetProject, sid)
       : convertToCodexJsonl(bundle, targetProject, sid);
     fs.writeFileSync(destFile, content, 'utf8');
+
+    const msgs = extractNormalizedMessages(bundle);
+    const firstUser = msgs.find((m) => m.role === 'user')?.text || '';
+    const title = bundle.note || (firstUser ? firstUser.slice(0, 80) : `Session ${sid}`);
+    const sqlIdx = upsertCodexStateSqlite({
+      codexHome,
+      db_path,
+      sessionId: sid,
+      rolloutPath: destFile,
+      targetProject,
+      title,
+      firstUserMessage: firstUser,
+      git: bundle.git || null,
+    });
+    const idxJsonl = appendCodexSessionIndex({ codexHome, sessionId: sid, title });
+
     if (!isNative) {
       warnings.push(`跨 Agent 转换：已将 ${bundle.source_agent} 会话转换为 Codex rollout JSONL 并绑定工作区`);
+    }
+    if (sqlIdx.indexed) {
+      warnings.push(`已同步写入 Codex SQLite 索引（${path.basename(sqlIdx.db_path)} threads 表）`);
     }
     return {
       imported: true,
       mode: isNative ? 'native' : 'converted_native',
       workspace_dir: targetProject,
       written_path: destFile,
+      sqlite_indexed: Boolean(sqlIdx.indexed),
+      ...(sqlIdx.db_path ? { sqlite_db_path: sqlIdx.db_path } : {}),
+      session_index_updated: Boolean(idxJsonl.updated),
       resume_cwd: targetProject,
       resume_command: `codex resume ${sid}`,
-      message: `已导入 Codex 会话并绑定工作区 ${targetProject}，可执行：codex resume ${sid}`,
+      message: `已导入 Codex 会话并绑定工作区 ${targetProject}${sqlIdx.indexed ? '（已更新 state SQLite 索引）' : ''}，可执行：codex resume ${sid}`,
       warnings,
     };
   }
 
   if (target_agent === 'dsh') {
+    const dshHome = getDshHome();
+    const msgs = extractNormalizedMessages(bundle);
+
+    // 1. If DSH SQLite backend is explicitly provided or detected, write directly into SQLite
+    const dshSqlDb = findDshSqliteDb(dshHome, db_path);
+    if (dshSqlDb) {
+      const dshSid =
+        bundle.session_id && /^session-[0-9a-f-]{8,}$/i.test(bundle.session_id)
+          ? bundle.session_id
+          : `session-${crypto.randomUUID()}`;
+      const { header, events } = buildDshV4Events({
+        messages: msgs,
+        sessionId: dshSid,
+        targetProject,
+        note: bundle.note || null,
+        sourceAgent: bundle.source_agent || 'generic',
+        createdAt: bundle.created_at ? Date.parse(bundle.created_at) || Date.now() : Date.now(),
+      });
+      const sqlRes = importDshSqlite({
+        dshHome,
+        db_path: dshSqlDb,
+        targetProject,
+        sessionId: dshSid,
+        header,
+        events,
+      });
+      if (sqlRes.imported) {
+        return sqlRes;
+      }
+      warnings.push(sqlRes.message || 'DSH SQLite 写入失败，尝试原生 v4 zstd 导入');
+    }
+
+    // 2. Primary DSH-Go native v4 import (multi-frame checksummed zstd + workspace.json + self-verify)
+    const nativeRes = importDshNativeV4({
+      bundle,
+      targetProject,
+      dshHome,
+      messages: msgs,
+    });
+    if (nativeRes.imported) {
+      if (warnings.length > 0) nativeRes.warnings = [...warnings, ...(nativeRes.warnings || [])];
+      return nativeRes;
+    }
+    if (nativeRes.message) warnings.push(nativeRes.message);
+
+    // 3. Fallback: DSH_SHUTTLE_CLI if configured
     const cli = process.env.DSH_SHUTTLE_CLI;
-    if (!cli) {
-      const handoff = writeHandoffFiles({ bundle, targetProject, git_check, workspace_result, write_handoff });
-      return {
-        imported: false,
-        mode: 'instructions',
-        workspace_dir: targetProject,
-        ...handoff,
-        message: '未配置环境变量 DSH_SHUTTLE_CLI。已生成工作区交接文档供 DSH 直接读取续聊；也可设置 DSH_SHUTTLE_CLI 后执行原生导入。',
-        warnings,
-      };
+    if (cli) {
+      const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'shuttle-dsh-'));
+      try {
+        const ext = bundle.raw_format === 'jsonl' ? '.jsonl' : '.json';
+        const srcFile = path.join(tmpDir, `source${ext}`);
+        const rewritten =
+          bundle.raw_format === 'json'
+            ? rewriteOpenCodeJson(bundle.raw, targetProject)
+            : rewriteClaudeJsonl(bundle.raw, targetProject, sid);
+        fs.writeFileSync(srcFile, rewritten, 'utf8');
+        const args = [cli, 'import', '--from', bundle.source_agent, '--source', srcFile, '--apply'];
+        const output = execFileSync(process.execPath, args, {
+          cwd: fs.existsSync(targetProject) ? targetProject : undefined,
+          encoding: 'utf8',
+          stdio: ['ignore', 'pipe', 'pipe'],
+        }).trim();
+        return {
+          imported: true,
+          mode: 'native',
+          workspace_dir: targetProject,
+          message: output || `已通过 dsh-shuttle 导入 DSH 会话（工作区：${targetProject}）`,
+          warnings,
+        };
+      } catch (err) {
+        warnings.push(`调用 dsh-shuttle 失败：${err.message}`);
+      } finally {
+        fs.rmSync(tmpDir, { recursive: true, force: true });
+      }
     }
-    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'shuttle-dsh-'));
-    try {
-      const ext = bundle.raw_format === 'jsonl' ? '.jsonl' : '.json';
-      const srcFile = path.join(tmpDir, `source${ext}`);
-      const rewritten =
-        bundle.raw_format === 'json'
-          ? rewriteOpenCodeJson(bundle.raw, targetProject)
-          : rewriteClaudeJsonl(bundle.raw, targetProject, sid);
-      fs.writeFileSync(srcFile, rewritten, 'utf8');
-      const args = [cli, 'import', '--from', bundle.source_agent, '--source', srcFile, '--apply'];
-      const output = execFileSync(process.execPath, args, {
-        cwd: fs.existsSync(targetProject) ? targetProject : undefined,
-        encoding: 'utf8',
-        stdio: ['ignore', 'pipe', 'pipe'],
-      }).trim();
-      return {
-        imported: true,
-        mode: 'native',
-        workspace_dir: targetProject,
-        message: output || `已通过 dsh-shuttle 导入 DSH 会话（工作区：${targetProject}）`,
-        warnings,
-      };
-    } catch (err) {
-      const handoff = writeHandoffFiles({ bundle, targetProject, git_check, workspace_result, write_handoff });
-      return {
-        imported: false,
-        mode: 'fallback_markdown',
-        workspace_dir: targetProject,
-        ...handoff,
-        message: `调用 dsh-shuttle 失败（${err.message}），已写入交接文件供续聊`,
-        warnings,
-      };
-    } finally {
-      fs.rmSync(tmpDir, { recursive: true, force: true });
-    }
+
+    const handoff = writeHandoffFiles({ bundle, targetProject, git_check, workspace_result, write_handoff });
+    return {
+      imported: false,
+      mode: write_handoff ? 'fallback_markdown' : 'error',
+      workspace_dir: targetProject,
+      ...handoff,
+      message: write_handoff
+        ? 'DSH 原生导入不可用，已按请求写入交接文档'
+        : 'DSH 原生 v4 导入不可用（需要 Node >= 22 内置 zstd 支持，或配置 DSH_SHUTTLE_CLI）。',
+      warnings,
+    };
   }
 
   const handoff = writeHandoffFiles({ bundle, targetProject, git_check, workspace_result, write_handoff });
   return {
     imported: false,
-    mode: 'fallback_markdown',
+    mode: write_handoff ? 'fallback_markdown' : 'unsupported_target',
     workspace_dir: targetProject,
     ...handoff,
-    message: `${target_agent} 暂使用归一化交接文档续聊（已自动写入 handoff 文件）。`,
+    message: write_handoff
+      ? `${target_agent} 暂不支持直接写入原生库，已按请求写入 handoff 文件。`
+      : `${target_agent} 暂不支持直接写入原生会话库（如需生成交接文档请显式传入 write_handoff: true）。`,
     warnings,
   };
 }
@@ -2097,10 +2083,11 @@ export function unpackBundle({
   bundle_path,
   target_agent,
   project_dir = null,
+  db_path = null,
   apply = false,
   apply_diff = false,
   passphrase = null,
-  write_handoff = true,
+  write_handoff = false,
   _direction = 'unpack',
   _workspace_result = null,
 }) {
@@ -2123,6 +2110,7 @@ export function unpackBundle({
     bundle,
     target_agent,
     project_dir,
+    db_path,
     apply,
     git_check,
     workspace_result: _workspace_result,
@@ -2161,11 +2149,12 @@ export async function unpackBundleWithWorkspace({
   target_agent = null,
   project_dir = null,
   extract_dir = null,
+  db_path = null,
   overwrite = false,
   apply = false,
   apply_diff = false,
   passphrase = null,
-  write_handoff = true,
+  write_handoff = false,
   _direction = 'unpack',
 }) {
   if (!bundle_path || !fs.existsSync(bundle_path)) {
@@ -2242,6 +2231,7 @@ export async function unpackBundleWithWorkspace({
     bundle_path,
     target_agent: resolvedTargetAgent,
     project_dir: effectiveProjectDir,
+    db_path,
     apply,
     apply_diff,
     passphrase,
@@ -2262,11 +2252,12 @@ export async function receiveBundle({
   target_agent = null,
   project_dir = null,
   extract_dir = null,
+  db_path = null,
   overwrite = false,
   apply = false,
   apply_diff = false,
   passphrase = null,
-  write_handoff = true,
+  write_handoff = false,
 }) {
   if (!url) {
     throw new Error('请提供交接包下载 url');
@@ -2303,6 +2294,7 @@ export async function receiveBundle({
     target_agent,
     project_dir,
     extract_dir,
+    db_path,
     overwrite,
     apply,
     apply_diff,
@@ -2492,11 +2484,12 @@ export async function fetchRelay({
   target_agent = null,
   project_dir = null,
   extract_dir = null,
+  db_path = null,
   overwrite = false,
   apply = false,
   apply_diff = false,
   passphrase = null,
-  write_handoff = true,
+  write_handoff = false,
 }) {
   if (!code) throw new Error('请提供 8 位取件码 code');
   if (!relay_url) throw new Error('请提供 relay_url');
@@ -2534,6 +2527,7 @@ export async function fetchRelay({
     target_agent,
     project_dir,
     extract_dir,
+    db_path,
     overwrite,
     apply,
     apply_diff,
@@ -2899,6 +2893,7 @@ export async function syncPush({
   agent = null,
   session_id = null,
   session_file = null,
+  db_path = null,
   note = null,
   transport = 'lan',
   include_project = 'archive',
@@ -2929,7 +2924,7 @@ export async function syncPush({
   const requireProjectMatch = !session_id && !session_file;
 
   if (!selectedAgent && !session_file) {
-    const { workspaces } = await listWorkspaces({ agent: 'all', project_dir, limit: 10 });
+    const { workspaces } = await listWorkspaces({ agent: 'all', project_dir, limit: 10, db_path });
     const match = workspaces.find((w) => w.project_dir && sameDir(w.project_dir, project_dir));
     if (!match || !match.sessions || match.sessions.length === 0) {
       throw new Error(`未在任何 Agent 中找到工作区「${project_dir}」关联的会话。请先调用 shuttle_workspaces 查看可用工作区，或显式指定 agent 与 session_file`);
@@ -2946,6 +2941,7 @@ export async function syncPush({
     session_id: selectedSessionId,
     session_file,
     project_dir,
+    db_path,
     note,
     encrypt_to,
     encrypt_to_contact,
@@ -2986,7 +2982,7 @@ export async function syncPush({
       encryption_mode: packed.encryption_mode,
       workspace: packed.workspace || null,
       ...served,
-      message: '已开启工作区+会话一次性局域网同步。接收端只需调用 shuttle_sync_pull(url=..., target_dir=...) 即可自动拉取工作区、还原文件并导入对应 Agent。',
+      message: '已开启工作区+会话一次性局域网同步。接收端只需调用 shuttle_sync_pull(url=..., target_dir=...) 即可自动拉取工作区、还原文件并直接导入对应 Agent。',
     };
   }
 
@@ -3006,7 +3002,7 @@ export async function syncPush({
     workspace: packed.workspace || null,
     ...relayed,
     message: relayed.sent
-      ? '已将加密工作区与会话同步至中转站。接收端调用 shuttle_sync_pull(code=..., workspace_code=..., relay_url=..., target_dir=...) 即可还原并导入。'
+      ? '已将加密工作区与会话同步至中转站。接收端调用 shuttle_sync_pull(code=..., workspace_code=..., relay_url=..., target_dir=...) 即可还原并直接导入。'
       : relayed.message,
   };
 }
@@ -3021,11 +3017,12 @@ export async function syncPull({
   workspace_path = null,
   target_dir = null,
   project_dir = null,
+  db_path = null,
   target_agent = null,
   overwrite = false,
   apply_diff = false,
   passphrase = null,
-  write_handoff = true,
+  write_handoff = false,
 } = {}) {
   const destDir = target_dir || project_dir;
   if (!destDir) {
@@ -3040,6 +3037,7 @@ export async function syncPull({
       target_agent,
       project_dir: destDir,
       extract_dir: destDir,
+      db_path,
       overwrite,
       apply: true,
       apply_diff,
@@ -3054,6 +3052,7 @@ export async function syncPull({
       target_agent,
       project_dir: destDir,
       extract_dir: destDir,
+      db_path,
       overwrite,
       apply: true,
       apply_diff,
@@ -3067,6 +3066,7 @@ export async function syncPull({
       target_agent,
       project_dir: destDir,
       extract_dir: destDir,
+      db_path,
       overwrite,
       apply: true,
       apply_diff,

@@ -28,6 +28,11 @@ import {
   extractTarGzBuffer,
 } from '../src/archive.mjs';
 import {
+  decompressDshZstdFile,
+  decompressFirstZstdFrame,
+  isZstdAvailable,
+} from '../src/dsh_native.mjs';
+import {
   computeFingerprint,
   decryptProjectFile,
   getPublicIdentity,
@@ -571,18 +576,23 @@ async function main() {
   assert.ok(fs.existsSync(unpackedCodex.import_result.written_path));
   assert.ok(unpackedCodex.import_result.resume_command.startsWith('codex resume '));
 
-  // DSH mock CLI + fallback
+  // DSH native v4 import (default when Node >= 22 supports zstd) + fallback CLI when zstd unavailable
+  const dshStageDHome = path.join(tmpRoot, 'dsh-stage-d');
+  process.env.DSH_HOME = dshStageDHome;
   delete process.env.DSH_SHUTTLE_CLI;
-  const dshFallback = unpackBundle({ bundle_path: packedClaude.bundle_path, target_agent: 'dsh', apply: true });
-  assert.equal(dshFallback.import_result.mode, 'instructions');
-
-  const mockDshCli = path.join(tmpRoot, 'mock-dsh-cli.mjs');
-  fs.writeFileSync(mockDshCli, `console.log('MOCK DSH IMPORT OK: ' + process.argv.slice(2).join(' '));\n`, 'utf8');
-  process.env.DSH_SHUTTLE_CLI = mockDshCli;
-  const dshImported = unpackBundle({ bundle_path: packedClaude.bundle_path, target_agent: 'dsh', apply: true });
-  assert.equal(dshImported.import_result.imported, true);
-  assert.ok(dshImported.import_result.message.includes('MOCK DSH IMPORT OK'));
-  delete process.env.DSH_SHUTTLE_CLI;
+  delete process.env.DSH_DB_PATH;
+  const dshRes = unpackBundle({ bundle_path: packedClaude.bundle_path, target_agent: 'dsh', project_dir: path.join(tmpRoot, 'dsh-proj'), apply: true });
+  if (isZstdAvailable()) {
+    assert.equal(dshRes.import_result.imported, true);
+    assert.equal(dshRes.import_result.mode, 'dsh_native_v4');
+    assert.equal(dshRes.import_result.verified, true);
+    assert.ok(fs.existsSync(dshRes.import_result.written_path));
+    assert.ok(fs.existsSync(dshRes.import_result.lock_path));
+    assert.ok(fs.existsSync(dshRes.import_result.workspace_json_path));
+  } else {
+    assert.equal(dshRes.import_result.imported, false);
+  }
+  delete process.env.DSH_HOME;
 
   // Gemini CLI / Qwen Code / Antigravity
   const jsonlFile = path.join(tmpRoot, 'agent.jsonl');
@@ -988,21 +998,305 @@ async function main() {
   const ocClaudeFirst = JSON.parse(fs.readFileSync(pulledOcToClaude.import_result.written_path, 'utf8').trim().split('\n')[0]);
   assert.equal(ocClaudeFirst.cwd, path.resolve(targetOcToClaude));
 
-  // 5) Fallback mode (dsh without DSH_SHUTTLE_CLI): writes durable handoff file + excludes .shuttle/ from git status
-  delete process.env.DSH_SHUTTLE_CLI;
-  const targetDsh = path.join(tmpRoot, 'synced-dsh');
-  const pulledDsh = await syncPull({
+  // 5) Explicit write_handoff=false default check: generic unsupported target does NOT write handoff.md unless requested
+  const targetNoHandoff = path.join(tmpRoot, 'synced-no-handoff');
+  const pulledNoHandoff = await syncPull({
     bundle_path: localOcPush.bundle_path,
-    target_dir: targetDsh,
-    target_agent: 'dsh',
+    target_dir: targetNoHandoff,
+    target_agent: 'generic',
   });
-  assert.equal(pulledDsh.workspace_result.extracted, true);
-  assert.ok(pulledDsh.import_result.handoff_path && fs.existsSync(pulledDsh.import_result.handoff_path));
-  assert.ok(pulledDsh.import_result.workspace_handoff_path && fs.existsSync(pulledDsh.import_result.workspace_handoff_path));
-  const excludeContent = fs.readFileSync(path.join(targetDsh, '.git', 'info', 'exclude'), 'utf8');
-  assert.ok(excludeContent.includes('.shuttle/'));
-  const dshGitStatus = runGit(['status', '--porcelain'], targetDsh);
-  assert.ok(!dshGitStatus.includes('.shuttle'), 'Workspace .shuttle/ handoff dir must stay excluded from git status');
+  assert.equal(pulledNoHandoff.import_result.imported, false);
+  assert.ok(!fs.existsSync(path.join(targetNoHandoff, '.shuttle', 'handoff.md')), 'handoff.md must NOT be written by default');
+
+  const pulledWithHandoff = await syncPull({
+    bundle_path: localOcPush.bundle_path,
+    target_dir: path.join(tmpRoot, 'synced-with-handoff'),
+    target_agent: 'generic',
+    write_handoff: true,
+  });
+  assert.ok(pulledWithHandoff.import_result.workspace_handoff_path && fs.existsSync(pulledWithHandoff.import_result.workspace_handoff_path));
+  assert.ok(fs.readFileSync(path.join(pulledWithHandoff.target_dir, '.git', 'info', 'exclude'), 'utf8').includes('.shuttle/'));
+
+  // 6) DSH-Go Native v4 (session.v4.jsonl.zstd + workspace.json + system conversion + base64 slimming + round-trip)
+  if (isZstdAvailable()) {
+    const dshHome = path.join(tmpRoot, 'dsh-native-home');
+    fs.mkdirSync(path.join(dshHome, 'storages'), { recursive: true });
+    fs.writeFileSync(
+      path.join(dshHome, 'storages', 'workspace.json'),
+      JSON.stringify({ tables: { workspaces: {} } }),
+      'utf8'
+    );
+    process.env.DSH_HOME = dshHome;
+    delete process.env.DSH_SHUTTLE_CLI;
+    delete process.env.DSH_DB_PATH;
+
+    const bigB64 = 'QUJD'.repeat(2000); // 8000 chars (> 4096 threshold)
+    const richOcFile = path.join(tmpRoot, 'rich-opencode.json');
+    fs.writeFileSync(
+      richOcFile,
+      JSON.stringify({
+        info: { id: 'ses_rich_1', title: 'DSH Native Test' },
+        messages: [
+          { info: { role: 'system' }, parts: [{ type: 'text', text: 'System instruction rule' }] },
+          { info: { role: 'user' }, parts: [{ type: 'text', text: `Check archive:\n---BEGIN_TEST_TAR_GZ_B64---\n${bigB64}\n---END_TEST_TAR_GZ_B64---` }] },
+          { info: { role: 'assistant' }, parts: [{ type: 'text', text: 'Archive verified and extracted.' }] },
+        ],
+      }),
+      'utf8'
+    );
+    setShuttleHome(syncHomeA);
+    const richPush = await syncPush({
+      project_dir: wsAlpha,
+      agent: 'opencode',
+      session_file: richOcFile,
+      transport: 'local',
+      include_project: 'archive',
+      encrypt_to_contact: 'mobile',
+      note: 'native dsh v4 handoff',
+    });
+
+    setShuttleHome(syncHomeB);
+    const targetDshNative = path.join(tmpRoot, 'synced-dsh-native');
+    const pulledDsh = await syncPull({
+      bundle_path: richPush.bundle_path,
+      target_dir: targetDshNative,
+      target_agent: 'dsh',
+    });
+    assert.equal(pulledDsh.workspace_result.extracted, true);
+    assert.equal(pulledDsh.import_result.imported, true);
+    assert.equal(pulledDsh.import_result.mode, 'dsh_native_v4');
+    assert.equal(pulledDsh.import_result.verified, true);
+    assert.ok(!fs.existsSync(path.join(targetDshNative, '.shuttle', 'handoff.md')), 'DSH native import must NOT create handoff.md by default');
+
+    // Verify Frame 0 single-line v4 header (no null optional fields)
+    const zstdBuf = fs.readFileSync(pulledDsh.import_result.written_path);
+    const frame0 = decompressFirstZstdFrame(zstdBuf);
+    assert.equal(frame0.indexOf(0x0a), frame0.length - 1, 'Frame 0 must contain exactly one line ending in LF');
+    const dshHeader = JSON.parse(frame0.toString('utf8').trim());
+    assert.equal(dshHeader.version, 4);
+    assert.equal(dshHeader.isSeeded, false);
+    assert.equal(dshHeader.cwd, path.resolve(targetDshNative));
+    assert.ok(Object.values(dshHeader).every((v) => v !== null));
+
+    // Verify events: system -> user/message, base64 slimmed, assistant/message stream dt:[]
+    const fullDshLines = decompressDshZstdFile(pulledDsh.import_result.written_path).trim().split('\n').slice(1).map((l) => JSON.parse(l));
+    const userEvs = fullDshLines.filter((e) => e.type === 'user/message');
+    const asstEvs = fullDshLines.filter((e) => e.type === 'assistant/message');
+    assert.ok(userEvs.length >= 2);
+    assert.ok(userEvs[0].data.content[0].text.includes('[imported system message]'));
+    assert.ok(userEvs[1].data.content[0].text.includes('omitted embedded base64 payload'));
+    assert.ok(!userEvs[1].data.content[0].text.includes(bigB64.slice(0, 200)));
+    assert.equal(asstEvs.length, 1);
+    assert.equal(asstEvs[0].surfaceOp, 'append');
+    assert.ok(asstEvs[0].data.message.id);
+    const textChunk = asstEvs[0].data.stream.find((s) => s.type === 'text-chunks');
+    assert.deepEqual(textChunk.dt, []);
+
+    // Verify workspace.json updated + backup created
+    const wsJson = JSON.parse(fs.readFileSync(pulledDsh.import_result.workspace_json_path, 'utf8'));
+    const wsRecord = wsJson.tables.workspaces[pulledDsh.import_result.workspace_id];
+    assert.equal(wsRecord.sessionIds[0], pulledDsh.import_result.session_id);
+    assert.ok(pulledDsh.import_result.workspace_backup_path && fs.existsSync(pulledDsh.import_result.workspace_backup_path));
+
+    // Verify round-trip discovery & export from DSH v4
+    const dshWorkspaces = await listWorkspaces({ agent: 'dsh' });
+    assert.ok(dshWorkspaces.workspaces.some((w) => w.project_dir && path.resolve(w.project_dir) === path.resolve(targetDshNative)));
+    const rePackedDsh = await packSession({ agent: 'dsh', project_dir: targetDshNative });
+    assert.equal(rePackedDsh.session_id, pulledDsh.import_result.session_id);
+    delete process.env.DSH_HOME;
+  }
+
+  // 7) Direct SQLite imports (OpenCode V2 + child tree + ID collision safety, OpenCode V1, Codex state_5.sqlite, DSH sessions.sqlite)
+  if (sqlite) {
+    // 7a. OpenCode V2 source DB + target DB
+    const ocV2SrcDbPath = path.join(tmpRoot, 'oc-v2-src.db');
+    const ocV2DstDbPath = path.join(tmpRoot, 'oc-v2-dst.db');
+    const ocV2Schema = `
+      CREATE TABLE project (id TEXT PRIMARY KEY, worktree TEXT NOT NULL, vcs TEXT, name TEXT, time_created INTEGER NOT NULL, time_updated INTEGER NOT NULL, sandboxes TEXT NOT NULL);
+      CREATE TABLE session_v2 (id TEXT PRIMARY KEY, project_id TEXT NOT NULL, parent_id TEXT, slug TEXT NOT NULL, directory TEXT NOT NULL, path TEXT, title TEXT NOT NULL, version TEXT NOT NULL, resume_attempts INTEGER NOT NULL DEFAULT 0, time_created INTEGER NOT NULL, time_updated INTEGER NOT NULL);
+      CREATE TABLE session_message (id TEXT PRIMARY KEY, session_id TEXT NOT NULL, type TEXT NOT NULL, seq INTEGER NOT NULL, time_created INTEGER NOT NULL, time_updated INTEGER NOT NULL, data TEXT NOT NULL);
+      CREATE TABLE event_sequence (aggregate_id TEXT PRIMARY KEY, seq INTEGER NOT NULL, owner_id TEXT);
+    `;
+    const srcV2Db = new sqlite.DatabaseSync(ocV2SrcDbPath);
+    srcV2Db.exec(ocV2Schema);
+    srcV2Db.prepare('INSERT INTO project VALUES (?, ?, ?, ?, ?, ?, ?)').run('proj_alpha', wsAlpha, 'git', 'ws-alpha', 1000, 2000, '[]');
+    srcV2Db.prepare('INSERT INTO session_v2 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)').run('ses_v2_main', 'proj_alpha', null, 'main-slug', wsAlpha, wsAlpha, 'Main V2 Session', '2.0.0', 0, 1000, 3000);
+    srcV2Db.prepare('INSERT INTO session_v2 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)').run('ses_v2_child', 'proj_alpha', 'ses_v2_main', 'child-slug', wsAlpha, wsAlpha, 'Child V2 Subagent', '2.0.0', 0, 1500, 2500);
+    srcV2Db.prepare('INSERT INTO session_message VALUES (?, ?, ?, ?, ?, ?, ?)').run('msg_1', 'ses_v2_main', 'user', 0, 1000, 1000, JSON.stringify({ text: 'Hello V2 SQLite' }));
+    srcV2Db.prepare('INSERT INTO session_message VALUES (?, ?, ?, ?, ?, ?, ?)').run('msg_2', 'ses_v2_main', 'assistant', 1, 1100, 1100, JSON.stringify({ content: [{ type: 'text', text: 'Reply from V2' }] }));
+    srcV2Db.prepare('INSERT INTO session_message VALUES (?, ?, ?, ?, ?, ?, ?)').run('msg_c1', 'ses_v2_child', 'user', 0, 1500, 1500, JSON.stringify({ text: 'Child task prompt' }));
+    srcV2Db.close();
+
+    const dstV2Db = new sqlite.DatabaseSync(ocV2DstDbPath);
+    dstV2Db.exec(ocV2Schema);
+    dstV2Db.close();
+
+    // Push from V2 source DB
+    setShuttleHome(syncHomeA);
+    process.env.OPENCODE_DB_PATH = ocV2SrcDbPath;
+    const ocWsList = await listWorkspaces({ agent: 'opencode' });
+    assert.ok(ocWsList.workspaces.some((w) => w.project_dir && path.resolve(w.project_dir) === path.resolve(wsAlpha)));
+    const pushedV2 = await syncPush({
+      project_dir: wsAlpha,
+      agent: 'opencode',
+      db_path: ocV2SrcDbPath,
+      transport: 'local',
+      include_project: 'archive',
+      encrypt_to_contact: 'mobile',
+    });
+    assert.equal(pushedV2.children_count, 1);
+
+    // Pull directly into target V2 SQLite DB
+    setShuttleHome(syncHomeB);
+    const targetV2Dir = path.join(tmpRoot, 'synced-oc-v2');
+    const pulledV2 = await syncPull({
+      bundle_path: pushedV2.bundle_path,
+      target_dir: targetV2Dir,
+      target_agent: 'opencode',
+      db_path: ocV2DstDbPath,
+    });
+    assert.equal(pulledV2.import_result.imported, true);
+    assert.equal(pulledV2.import_result.mode, 'sqlite_v2');
+    assert.equal(pulledV2.import_result.imported_children.length, 1);
+    assert.ok(pulledV2.import_result.backup_path && fs.existsSync(pulledV2.import_result.backup_path));
+
+    const verifyV2Db = new sqlite.DatabaseSync(ocV2DstDbPath, { readOnly: true });
+    const projRow = verifyV2Db.prepare('SELECT * FROM project WHERE worktree = ?').get(path.resolve(targetV2Dir));
+    assert.ok(projRow, 'project row must be created for target workspace');
+    const mainRow = verifyV2Db.prepare('SELECT * FROM session_v2 WHERE id = ?').get('ses_v2_main');
+    assert.ok(mainRow);
+    assert.equal(mainRow.directory, path.resolve(targetV2Dir));
+    assert.equal(mainRow.project_id, projRow.id);
+    const childRow = verifyV2Db.prepare('SELECT * FROM session_v2 WHERE parent_id = ?').get('ses_v2_main');
+    assert.ok(childRow, 'child session must preserve parent_id');
+    const v2Msgs = verifyV2Db.prepare('SELECT * FROM session_message WHERE session_id = ? ORDER BY seq ASC').all('ses_v2_main');
+    assert.equal(v2Msgs.length, 2);
+    assert.equal(JSON.parse(v2Msgs[0].data).text, 'Hello V2 SQLite');
+    const seqRow = verifyV2Db.prepare('SELECT * FROM event_sequence WHERE aggregate_id = ?').get('ses_v2_main');
+    assert.equal(seqRow.seq, 2);
+    verifyV2Db.close();
+
+    // Re-importing the same bundle must succeed by allocating fresh IDs (no UNIQUE constraint failure)
+    const pulledV2Dup = await syncPull({
+      bundle_path: pushedV2.bundle_path,
+      target_dir: path.join(tmpRoot, 'synced-oc-v2-dup'),
+      target_agent: 'opencode',
+      db_path: ocV2DstDbPath,
+    });
+    assert.equal(pulledV2Dup.import_result.imported, true);
+    assert.notEqual(pulledV2Dup.import_result.session_id, 'ses_v2_main');
+
+    // 7b. OpenCode V1 SQLite direct import from cross-agent Claude Code bundle
+    const ocV1DstDbPath = path.join(tmpRoot, 'oc-v1-dst.db');
+    const dstV1Db = new sqlite.DatabaseSync(ocV1DstDbPath);
+    dstV1Db.exec(`
+      CREATE TABLE project (id TEXT PRIMARY KEY, worktree TEXT NOT NULL, vcs TEXT, name TEXT, time_created INTEGER NOT NULL, time_updated INTEGER NOT NULL, sandboxes TEXT NOT NULL);
+      CREATE TABLE session (id TEXT PRIMARY KEY, project_id TEXT NOT NULL, parent_id TEXT, slug TEXT NOT NULL, directory TEXT NOT NULL, title TEXT NOT NULL, version TEXT NOT NULL, time_created INTEGER NOT NULL, time_updated INTEGER NOT NULL);
+      CREATE TABLE message (id TEXT PRIMARY KEY, session_id TEXT NOT NULL, time_created INTEGER NOT NULL, time_updated INTEGER NOT NULL, data TEXT NOT NULL);
+      CREATE TABLE part (id TEXT PRIMARY KEY, message_id TEXT NOT NULL, session_id TEXT NOT NULL, time_created INTEGER NOT NULL, time_updated INTEGER NOT NULL, data TEXT NOT NULL);
+    `);
+    dstV1Db.close();
+    const pulledV1 = await syncPull({
+      bundle_path: pushedV2.bundle_path,
+      target_dir: path.join(tmpRoot, 'synced-oc-v1'),
+      target_agent: 'opencode',
+      db_path: ocV1DstDbPath,
+    });
+    assert.equal(pulledV1.import_result.imported, true);
+    assert.equal(pulledV1.import_result.mode, 'sqlite_v1');
+    const verifyV1Db = new sqlite.DatabaseSync(ocV1DstDbPath, { readOnly: true });
+    assert.equal(verifyV1Db.prepare('SELECT count(*) as c FROM session').get().c, 2);
+    assert.ok(verifyV1Db.prepare('SELECT count(*) as c FROM part').get().c >= 2);
+    verifyV1Db.close();
+
+    // 7c. Negative: unknown SQLite schema fails cleanly without corrupting existing table
+    const unknownDbPath = path.join(tmpRoot, 'unknown-target.db');
+    const uDb = new sqlite.DatabaseSync(unknownDbPath);
+    uDb.exec('CREATE TABLE keep_me (x TEXT); INSERT INTO keep_me VALUES (\'safe\');');
+    uDb.close();
+    const pulledUnknown = await syncPull({
+      bundle_path: pushedV2.bundle_path,
+      target_dir: path.join(tmpRoot, 'synced-unknown'),
+      target_agent: 'opencode',
+      db_path: unknownDbPath,
+    });
+    assert.equal(pulledUnknown.import_result.imported, false);
+    assert.equal(pulledUnknown.import_result.reason, 'unknown_schema');
+    const checkUnknown = new sqlite.DatabaseSync(unknownDbPath, { readOnly: true });
+    assert.equal(checkUnknown.prepare('SELECT x FROM keep_me').get().x, 'safe');
+    checkUnknown.close();
+
+    // 7d. Codex state_5.sqlite threads index + session_index.jsonl
+    const codexIdxHome = path.join(tmpRoot, 'codex-sql-home');
+    fs.mkdirSync(codexIdxHome, { recursive: true });
+    const state5Path = path.join(codexIdxHome, 'state_5.sqlite');
+    const s5 = new sqlite.DatabaseSync(state5Path);
+    s5.exec(`
+      CREATE TABLE threads (
+        id TEXT PRIMARY KEY,
+        rollout_path TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL,
+        source TEXT NOT NULL,
+        model_provider TEXT NOT NULL,
+        cwd TEXT NOT NULL,
+        title TEXT NOT NULL,
+        first_user_message TEXT,
+        sandbox_policy TEXT NOT NULL,
+        approval_mode TEXT NOT NULL,
+        tokens_used INTEGER NOT NULL DEFAULT 0,
+        has_user_event INTEGER NOT NULL DEFAULT 0,
+        archived INTEGER NOT NULL DEFAULT 0,
+        archived_at INTEGER,
+        git_sha TEXT,
+        git_branch TEXT,
+        git_origin_url TEXT
+      );
+    `);
+    s5.close();
+    process.env.CODEX_HOME = codexIdxHome;
+    const targetCodexSql = path.join(tmpRoot, 'synced-codex-sql');
+    const pulledCodexSql = await syncPull({
+      bundle_path: pushedV2.bundle_path,
+      target_dir: targetCodexSql,
+      target_agent: 'codex',
+    });
+    assert.equal(pulledCodexSql.import_result.imported, true);
+    assert.equal(pulledCodexSql.import_result.sqlite_indexed, true);
+    assert.equal(pulledCodexSql.import_result.session_index_updated, true);
+    const verifyS5 = new sqlite.DatabaseSync(state5Path, { readOnly: true });
+    const threadRow = verifyS5.prepare('SELECT * FROM threads WHERE cwd = ?').get(path.resolve(targetCodexSql));
+    assert.ok(threadRow, 'Codex state_5.sqlite threads table must contain imported session');
+    assert.equal(threadRow.rollout_path, pulledCodexSql.import_result.written_path);
+    verifyS5.close();
+    assert.ok(fs.existsSync(path.join(codexIdxHome, 'session_index.jsonl')));
+
+    // 7e. DSH SQLite backend direct import
+    const dshSqlPath = path.join(tmpRoot, 'dsh-sessions.sqlite');
+    const dshDb = new sqlite.DatabaseSync(dshSqlPath);
+    dshDb.exec(`
+      CREATE TABLE sessions (id TEXT PRIMARY KEY, incarnation TEXT NOT NULL, cwd TEXT, created_at INTEGER NOT NULL);
+      CREATE TABLE events (session_id TEXT NOT NULL, seq INTEGER NOT NULL, type TEXT NOT NULL, time INTEGER NOT NULL, data TEXT NOT NULL, surface_op TEXT, PRIMARY KEY (session_id, seq));
+    `);
+    dshDb.close();
+    process.env.DSH_HOME = path.join(tmpRoot, 'dsh-sql-home');
+    const pulledDshSql = await syncPull({
+      bundle_path: pushedV2.bundle_path,
+      target_dir: path.join(tmpRoot, 'synced-dsh-sql'),
+      target_agent: 'dsh',
+      db_path: dshSqlPath,
+    });
+    assert.equal(pulledDshSql.import_result.imported, true);
+    assert.equal(pulledDshSql.import_result.mode, 'sqlite_dsh');
+    const verifyDshDb = new sqlite.DatabaseSync(dshSqlPath, { readOnly: true });
+    assert.equal(verifyDshDb.prepare('SELECT count(*) as c FROM sessions').get().c, 1);
+    assert.ok(verifyDshDb.prepare('SELECT count(*) as c FROM events').get().c >= 2);
+    verifyDshDb.close();
+
+    delete process.env.OPENCODE_DB_PATH;
+    delete process.env.DSH_HOME;
+  }
+
   syncRelay.close();
 
   closeActiveServers();

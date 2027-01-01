@@ -29,12 +29,13 @@ const PROTOCOL_VERSION = '2024-11-05';
 const TOOLS = [
   {
     name: 'shuttle_workspaces',
-    description: '按工作区目录聚合本机各 Agent（OpenCode / Claude Code / Codex / DSH 等）的会话与 Git 状态，方便用户先选工作区再一键同步',
+    description: '按工作区目录完整聚合本机各 Agent（OpenCode V2/V1 SQLite / Claude Code / Codex state_*.sqlite+rollout / DSH v4 zstd+SQLite）的会话与 Git 状态，避免截断遗漏工作区',
     inputSchema: {
       type: 'object',
       properties: {
         agent: { type: 'string', enum: ['all', ...SUPPORTED_AGENTS], description: '可选：筛选特定 agent（默认 all）' },
         project_dir: { type: 'string', description: '可选：仅查看指定工作区目录的会话' },
+        db_path: { type: 'string', description: '可选：显式指定 SQLite 数据库路径' },
         limit: { type: 'number', description: '可选：返回工作区数量上限（默认 50）' },
       },
     },
@@ -49,6 +50,7 @@ const TOOLS = [
         agent: { type: 'string', enum: SUPPORTED_AGENTS, description: '可选：指定源 agent（省略则自动选择该工作区最新会话所属 agent）' },
         session_id: { type: 'string', description: '可选：指定 session ID（省略则自动选择该工作区最新会话）' },
         session_file: { type: 'string', description: '可选：直接指定会话文件' },
+        db_path: { type: 'string', description: '可选：显式指定源 SQLite 数据库路径' },
         note: { type: 'string', description: '可选：给接手方的留言' },
         transport: { type: 'string', enum: ['lan', 'relay', 'local'], description: '可选：传输方式（默认 lan 一次性二维码；可选 relay / local）' },
         include_project: { type: 'string', enum: ['archive', 'git-bundle', 'none'], description: '可选：项目打包模式（默认 archive）' },
@@ -69,12 +71,13 @@ const TOOLS = [
   },
   {
     name: 'shuttle_sync_pull',
-    description: '工作区+会话一键同步接收并导入：从局域网 URL / 中转取件码 / 本地包拉取，自动验签解密、还原整个项目到 target_dir、自动绑定工作区路径映射并直接导入目标 Agent（跨 Agent 自动转换原生格式或写 .shuttle/handoff.md）',
+    description: '工作区+会话一键同步接收并原生导入：拉取、验签解密、还原整个项目到 target_dir，并直接写入目标 Agent 原生存储（OpenCode SQLite / DSH-Go v4 zstd+workspace.json / Codex rollout+state SQLite / Claude Code JSONL）',
     inputSchema: {
       type: 'object',
       properties: {
         target_dir: { type: 'string', description: '目标工作区目录（解压项目并绑定导入的会话到此目录）' },
         project_dir: { type: 'string', description: '可选：target_dir 的兼容别名' },
+        db_path: { type: 'string', description: '可选：显式指定目标 SQLite 数据库路径（如 opencode.db / state_5.sqlite / sessions.sqlite）' },
         url: { type: 'string', description: '来源一：局域网一次性链接（自动跟随拉取项目流）' },
         workspace_url: { type: 'string', description: '可选：显式指定项目流 URL' },
         code: { type: 'string', description: '来源二：8 位中转会话取件码' },
@@ -86,7 +89,7 @@ const TOOLS = [
         overwrite: { type: 'boolean', description: '可选：target_dir 非空时是否允许覆盖解包（默认 false）' },
         apply_diff: { type: 'boolean', description: '可选：若无项目包但含 git.diff，是否应用 diff（默认 false）' },
         passphrase: { type: 'string', description: '可选：口令解密' },
-        write_handoff: { type: 'boolean', description: '可选：回退/说明模式下是否写入 .shuttle/handoff.md（默认 true）' },
+        write_handoff: { type: 'boolean', description: '可选：仅在需要额外生成 .shuttle/handoff.md 文档时设为 true（默认 false）' },
       },
       required: ['target_dir'],
     },
@@ -101,6 +104,7 @@ const TOOLS = [
         session_id: { type: 'string', description: '可选：session ID' },
         session_file: { type: 'string', description: '可选：直接指定 session 文件路径' },
         project_dir: { type: 'string', description: '可选：项目目录（匹配工作区会话并采集 git 状态；启用 include_project 时必传）' },
+        db_path: { type: 'string', description: '可选：显式指定源 SQLite 数据库路径' },
         note: { type: 'string', description: '可选：给接手方的留言' },
         encrypt_to: { type: 'string', description: '可选：接收方 X25519 公钥（base64 SPKI DER）' },
         encrypt_to_contact: { type: 'string', description: '可选：本地联系人名称（优先从 contacts.json 解析公钥）' },
@@ -131,7 +135,7 @@ const TOOLS = [
   },
   {
     name: 'shuttle_receive',
-    description: '从一次性 URL 下载交接包（自动跟随下载伴生项目密文流）到 ~/.shuttle/inbox/，验签、解密并按目标 agent 解包/导入',
+    description: '从一次性 URL 下载交接包（自动跟随下载伴生项目密文流）到 ~/.shuttle/inbox/，验签、解密并直接导入目标 agent 原生存储',
     inputSchema: {
       type: 'object',
       properties: {
@@ -140,18 +144,19 @@ const TOOLS = [
         target_agent: { type: 'string', enum: SUPPORTED_AGENTS, description: '可选：目标 agent 类型（默认与源会话相同）' },
         project_dir: { type: 'string', description: '可选：本机项目目录（用于 git 一致性检查；未指定 extract_dir 时也作为解包目标）' },
         extract_dir: { type: 'string', description: '可选：项目归档解包目标目录（默认拒绝覆盖非空目录）' },
+        db_path: { type: 'string', description: '可选：显式指定目标 SQLite 数据库路径' },
         overwrite: { type: 'boolean', description: '可选：目标目录非空时是否允许覆盖解包（默认 false）' },
         apply: { type: 'boolean', description: '可选：是否实际执行导入及项目解包' },
         apply_diff: { type: 'boolean', description: '可选：是否在 apply=true 时同时 git apply 未提交 diff（默认 false）' },
         passphrase: { type: 'string', description: '可选：口令解密模式' },
-        write_handoff: { type: 'boolean', description: '可选：回退/说明模式下是否写入 .shuttle/handoff.md（默认 true）' },
+        write_handoff: { type: 'boolean', description: '可选：仅在需要额外生成 .shuttle/handoff.md 文档时设为 true（默认 false）' },
       },
       required: ['url'],
     },
   },
   {
     name: 'shuttle_unpack',
-    description: '解包本地交接包及伴生项目密文流（验签、解密、自动路径映射、git 一致性检查、安全解包，可选导入目标 agent）',
+    description: '解包本地交接包及伴生项目密文流（验签、解密、自动路径映射、git 一致性检查、安全解包，可选直接导入目标 agent 原生存储）',
     inputSchema: {
       type: 'object',
       properties: {
@@ -160,11 +165,12 @@ const TOOLS = [
         target_agent: { type: 'string', enum: SUPPORTED_AGENTS, description: '可选：目标 agent 类型（默认与源会话相同）' },
         project_dir: { type: 'string', description: '可选：本机项目目录（用于 git 一致性检查；未指定 extract_dir 时也作为解包目标）' },
         extract_dir: { type: 'string', description: '可选：项目归档解包目标目录' },
+        db_path: { type: 'string', description: '可选：显式指定目标 SQLite 数据库路径' },
         overwrite: { type: 'boolean', description: '可选：目标目录非空时是否允许覆盖解包（默认 false）' },
         apply: { type: 'boolean', description: '可选：是否实际执行导入及项目解包' },
         apply_diff: { type: 'boolean', description: '可选：是否在 apply=true 时同时 git apply 未提交 diff（默认 false）' },
         passphrase: { type: 'string', description: '可选：口令解密模式' },
-        write_handoff: { type: 'boolean', description: '可选：回退/说明模式下是否写入 .shuttle/handoff.md（默认 true）' },
+        write_handoff: { type: 'boolean', description: '可选：仅在需要额外生成 .shuttle/handoff.md 文档时设为 true（默认 false）' },
       },
       required: ['bundle_path'],
     },
