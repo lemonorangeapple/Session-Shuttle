@@ -29,5 +29,13 @@
     "dsh",
     "e2ee"
   ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/lemonorangeapple/Session-Shuttle.git"
+  },
+  "homepage": "https://github.com/lemonorangeapple/Session-Shuttle#readme",
+  "bugs": {
+    "url": "https://github.com/lemonorangeapple/Session-Shuttle/issues"
+  },
   "license": "MIT"
 }

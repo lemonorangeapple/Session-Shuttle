@@ -1,0 +1,26 @@
+name: Feature Request
+description: Propose a new feature or improvement for Session Shuttle
+title: "[feat]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem / Motivation
+      description: What workflow friction or missing capability does this address?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed Solution
+      description: Describe the ideal MCP tool interface, flag, or behavior.
+    validations:
+      required: true
+  - type: checkboxes
+    id: constraints
+    attributes:
+      label: Design Constraints
+      options:
+        - label: This proposal keeps zero runtime dependencies
+        - label: This proposal does not send plaintext outside trusted devices

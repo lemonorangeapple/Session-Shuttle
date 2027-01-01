@@ -316,36 +316,43 @@ async function main() {
   assert.equal(gitDiverged.git_check.local_dirty, true);
 
   // OpenCode SQLite sub-agent tree (real temp SQLite DB + unknown schema fallback)
-  const sqlite = await import('node:sqlite');
-  const dbPath = path.join(tmpRoot, 'opencode.db');
-  const db = new sqlite.DatabaseSync(dbPath);
-  db.exec(`
-    CREATE TABLE session_v2 (id TEXT PRIMARY KEY, parent_id TEXT, title TEXT);
-    CREATE TABLE session_message (id TEXT PRIMARY KEY, session_id TEXT, data TEXT);
-    CREATE TABLE part (id TEXT PRIMARY KEY, message_id TEXT, data TEXT);
-  `);
-  db.prepare('INSERT INTO session_v2 VALUES (?, ?, ?)').run('ses_root', null, 'Root');
-  db.prepare('INSERT INTO session_v2 VALUES (?, ?, ?)').run('ses_child_1', 'ses_root', 'Child 1');
-  db.prepare('INSERT INTO session_v2 VALUES (?, ?, ?)').run('ses_child_2', 'ses_child_1', 'Grandchild');
-  db.prepare('INSERT INTO session_message VALUES (?, ?, ?)').run('m1', 'ses_child_1', JSON.stringify({ role: 'user' }));
-  db.prepare('INSERT INTO part VALUES (?, ?, ?)').run('p1', 'm1', JSON.stringify({ type: 'text', text: 'child task' }));
-  db.close();
+  let sqlite = null;
+  try {
+    sqlite = await import('node:sqlite');
+  } catch {
+    console.warn('SKIP: node:sqlite unavailable on this Node version (sub-agent tree test skipped)');
+  }
+  if (sqlite) {
+    const dbPath = path.join(tmpRoot, 'opencode.db');
+    const db = new sqlite.DatabaseSync(dbPath);
+    db.exec(`
+      CREATE TABLE session_v2 (id TEXT PRIMARY KEY, parent_id TEXT, title TEXT);
+      CREATE TABLE session_message (id TEXT PRIMARY KEY, session_id TEXT, data TEXT);
+      CREATE TABLE part (id TEXT PRIMARY KEY, message_id TEXT, data TEXT);
+    `);
+    db.prepare('INSERT INTO session_v2 VALUES (?, ?, ?)').run('ses_root', null, 'Root');
+    db.prepare('INSERT INTO session_v2 VALUES (?, ?, ?)').run('ses_child_1', 'ses_root', 'Child 1');
+    db.prepare('INSERT INTO session_v2 VALUES (?, ?, ?)').run('ses_child_2', 'ses_child_1', 'Grandchild');
+    db.prepare('INSERT INTO session_message VALUES (?, ?, ?)').run('m1', 'ses_child_1', JSON.stringify({ role: 'user' }));
+    db.prepare('INSERT INTO part VALUES (?, ?, ?)').run('p1', 'm1', JSON.stringify({ type: 'text', text: 'child task' }));
+    db.close();
 
-  process.env.OPENCODE_DB_PATH = dbPath;
-  const childTree = await exportOpenCodeChildren('ses_root');
-  assert.equal(childTree.children.length, 2);
-  assert.deepEqual(childTree.children.map((c) => c.session_id), ['ses_child_1', 'ses_child_2']);
+    process.env.OPENCODE_DB_PATH = dbPath;
+    const childTree = await exportOpenCodeChildren('ses_root');
+    assert.equal(childTree.children.length, 2);
+    assert.deepEqual(childTree.children.map((c) => c.session_id), ['ses_child_1', 'ses_child_2']);
 
-  // Unknown schema fallback
-  const badDbPath = path.join(tmpRoot, 'unknown.db');
-  const badDb = new sqlite.DatabaseSync(badDbPath);
-  badDb.exec('CREATE TABLE weird_table (foo TEXT);');
-  badDb.close();
-  process.env.OPENCODE_DB_PATH = badDbPath;
-  const fallbackTree = await exportOpenCodeChildren('ses_root');
-  assert.equal(fallbackTree.children.length, 0);
-  assert.ok(fallbackTree.note && fallbackTree.note.includes('未识别'));
-  delete process.env.OPENCODE_DB_PATH;
+    // Unknown schema fallback
+    const badDbPath = path.join(tmpRoot, 'unknown.db');
+    const badDb = new sqlite.DatabaseSync(badDbPath);
+    badDb.exec('CREATE TABLE weird_table (foo TEXT);');
+    badDb.close();
+    process.env.OPENCODE_DB_PATH = badDbPath;
+    const fallbackTree = await exportOpenCodeChildren('ses_root');
+    assert.equal(fallbackTree.children.length, 0);
+    assert.ok(fallbackTree.note && fallbackTree.note.includes('未识别'));
+    delete process.env.OPENCODE_DB_PATH;
+  }
 
   // >1MB gzip compression round-trip
   const bigFile = path.join(tmpRoot, 'big.json');

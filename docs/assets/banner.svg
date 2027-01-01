@@ -1,0 +1,71 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 320" width="1200" height="320" role="img" aria-label="Session Shuttle — Local-First, Zero-Dependency, E2E-Encrypted AI Agent Session Handoff">
+  <defs>
+    <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0b1020"/>
+      <stop offset="50%" stop-color="#111a33"/>
+      <stop offset="100%" stop-color="#0d1426"/>
+    </linearGradient>
+    <linearGradient id="accent" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#38bdf8"/>
+      <stop offset="50%" stop-color="#818cf8"/>
+      <stop offset="100%" stop-color="#34d399"/>
+    </linearGradient>
+    <radialGradient id="glowLeft" cx="20%" cy="50%" r="45%">
+      <stop offset="0%" stop-color="#38bdf8" stop-opacity="0.22"/>
+      <stop offset="100%" stop-color="#38bdf8" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="glowRight" cx="85%" cy="45%" r="40%">
+      <stop offset="0%" stop-color="#34d399" stop-opacity="0.18"/>
+      <stop offset="100%" stop-color="#34d399" stop-opacity="0"/>
+    </radialGradient>
+    <pattern id="grid" width="40" height="40" patternUnits="userSpaceOnUse">
+      <path d="M 40 0 L 0 0 0 40" fill="none" stroke="#94a3b8" stroke-opacity="0.06" stroke-width="1"/>
+    </pattern>
+  </defs>
+
+  <rect width="1200" height="320" rx="20" fill="url(#bg)"/>
+  <rect width="1200" height="320" rx="20" fill="url(#grid)"/>
+  <rect width="1200" height="320" rx="20" fill="url(#glowLeft)"/>
+  <rect width="1200" height="320" rx="20" fill="url(#glowRight)"/>
+  <rect x="1" y="1" width="1198" height="318" rx="19" fill="none" stroke="#334155" stroke-opacity="0.8" stroke-width="1.5"/>
+
+  <!-- Geometric Shuttle / Link Emblem -->
+  <g transform="translate(115, 92)">
+    <rect x="0" y="0" width="136" height="136" rx="28" fill="#0f172a" stroke="url(#accent)" stroke-width="2.5"/>
+    <!-- Left node (Desktop) -->
+    <rect x="24" y="42" width="32" height="26" rx="5" fill="none" stroke="#38bdf8" stroke-width="3"/>
+    <line x1="32" y1="76" x2="48" y2="76" stroke="#38bdf8" stroke-width="3" stroke-linecap="round"/>
+    <!-- Right node (Mobile) -->
+    <rect x="86" y="38" width="24" height="44" rx="5" fill="none" stroke="#34d399" stroke-width="3"/>
+    <circle cx="98" cy="74" r="2" fill="#34d399"/>
+    <!-- Shuttle arrows -->
+    <path d="M 59 48 L 81 48 M 74 42 L 81 48 L 74 54" fill="none" stroke="url(#accent)" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+    <path d="M 81 66 L 59 66 M 66 60 L 59 66 L 66 72" fill="none" stroke="url(#accent)" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+    <!-- Lock dot -->
+    <rect x="59" y="96" width="18" height="14" rx="3" fill="#818cf8" fill-opacity="0.25" stroke="#818cf8" stroke-width="2"/>
+    <path d="M 63 96 V 92 A 5 5 0 0 1 73 92 V 96" fill="none" stroke="#818cf8" stroke-width="2" stroke-linecap="round"/>
+  </g>
+
+  <!-- Title & Subtitle -->
+  <text x="290" y="138" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="60" font-weight="800" fill="#f8fafc" letter-spacing="-1">
+    Session Shuttle
+  </text>
+  <text x="292" y="182" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="22" font-weight="500" fill="#cbd5e1" letter-spacing="0.2">
+    Local-First · Zero-Dependency · E2E-Encrypted AI Agent Session Handoff
+  </text>
+
+  <!-- Pills -->
+  <g transform="translate(292, 208)" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13" font-weight="600">
+    <rect x="0" y="0" width="128" height="30" rx="15" fill="#1e293b" stroke="#38bdf8" stroke-opacity="0.5"/>
+    <text x="64" y="20" text-anchor="middle" fill="#7dd3fc">MCP 2024-11-05</text>
+
+    <rect x="140" y="0" width="112" height="30" rx="15" fill="#1e293b" stroke="#34d399" stroke-opacity="0.5"/>
+    <text x="196" y="20" text-anchor="middle" fill="#6ee7b7">0 Dependencies</text>
+
+    <rect x="264" y="0" width="198" height="30" rx="15" fill="#1e293b" stroke="#818cf8" stroke-opacity="0.5"/>
+    <text x="363" y="20" text-anchor="middle" fill="#c7d2fe">X25519 · AES-256-GCM</text>
+
+    <rect x="474" y="0" width="150" height="30" rx="15" fill="#1e293b" stroke="#f472b6" stroke-opacity="0.5"/>
+    <text x="549" y="20" text-anchor="middle" fill="#f9a8d4">Ed25519 Signed</text>
+  </g>
+</svg>

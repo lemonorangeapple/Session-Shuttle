@@ -1,0 +1,33 @@
+name: Agent Adapter Request
+description: Request or contribute support for a new AI coding agent
+title: "[adapter]: "
+labels: ["enhancement", "adapter"]
+body:
+  - type: input
+    id: agent_name
+    attributes:
+      label: Agent Name & Version
+      placeholder: e.g. Cursor / Windsurf / Cline / Aider
+    validations:
+      required: true
+  - type: input
+    id: storage_path
+    attributes:
+      label: Local Session Storage Path
+      placeholder: e.g. ~/.agent/sessions/*.jsonl or SQLite DB path
+    validations:
+      required: true
+  - type: textarea
+    id: format
+    attributes:
+      label: Export / Import Format or CLI
+      description: How are sessions exported, listed, and resumed? Provide sample redacted structure if possible.
+    validations:
+      required: true
+  - type: checkboxes
+    id: help
+    attributes:
+      label: Contribution
+      options:
+        - label: I am willing to help test this adapter on a real device
+        - label: I am willing to submit a PR
