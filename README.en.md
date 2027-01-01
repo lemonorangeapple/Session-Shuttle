@@ -21,6 +21,7 @@
 </p>
 
 <p align="center">
+  <a href="#let-your-agent-install-it">Agent Auto-Install</a> ·
   <a href="#quick-start">Quick Start</a> ·
   <a href="#architecture">Architecture</a> ·
   <a href="#mcp-tools-reference">Tools</a> ·
@@ -80,6 +81,25 @@ flowchart LR
 | **OpenCode Sub-Agent Tree** | Probes OpenCode's SQLite DB (`node:sqlite`) to recursively pack child sessions, with graceful fallback if the schema changes. |
 | **Transparent Compression** | Automatically gzips payloads over 1 MB before encrypting; optional `summarize_old` trims long tool outputs in earlier turns. |
 | **Cross-Agent Normalization** | Native resume/import where supported, with a unified `### role` Markdown transcript fallback so handoffs never break. |
+
+## Let Your Agent Install It
+
+Copy and paste the prompt below into your current AI coding agent (OpenCode / Claude Code / Codex / DSH / dsh-Go) to install, verify, and register Session Shuttle automatically:
+
+```text
+Please install and configure Session Shuttle MCP for me (repo: https://github.com/lemonorangeapple/Session-Shuttle):
+
+1. Check Node.js version (requires >= 18; >= 22 recommended for OpenCode SQLite child-session trees). If missing, stop and let me know.
+2. Clone the repository to a persistent directory (e.g. ~/Session-Shuttle), or run git pull if it already exists.
+3. Inside <clone-dir>/session-shuttle, run `node test/smoke.mjs` and confirm it outputs `SMOKE PASS` (zero runtime dependencies — do NOT run `npm install`).
+4. Register `<clone-dir>/session-shuttle/src/server.mjs` (using its absolute path) as a local stdio MCP server named `session-shuttle` for your agent, preserving all existing MCP entries:
+   - OpenCode: add `mcp.session-shuttle` in `~/.config/opencode/opencode.json` (`type: "local"`, `command: ["node", "<abs-path>"]`)
+   - Claude Code: run `claude mcp add session-shuttle -- node <abs-path>`
+   - Codex: add `[mcp_servers.session-shuttle]` in `~/.codex/config.toml` (`command = "node"`, `args = ["<abs-path>"]`)
+   - DSH / dsh-Go: add `{ "command": "node", "args": ["<abs-path>"] }` to the MCP config (ask for `env.DSH_SHUTTLE_CLI` if `dsh-shuttle` is installed)
+5. Never read, print, or share private keys from `~/.shuttle/identity.json`.
+6. When done, tell me which config file was updated and remind me to reload MCP. No manual fingerprint check is needed — when I want to link another device, just use `shuttle_pair` with a pairing code.
+```
 
 ## Quick Start
 
@@ -158,6 +178,7 @@ node session-shuttle/src/relay.mjs --port 8787 --host 0.0.0.0 --ttl 1800
 | `shuttle_context` | Return normalized Markdown transcript, note, git state, and signature status | `bundle_path`, `passphrase?` |
 | `shuttle_identity` | View or rotate (`rotate: true`) X25519 + Ed25519 keys and fingerprints | `rotate?` |
 | `shuttle_contacts` | Manage trusted device contacts (`add` / `list` / `remove`) | `action`, `name?`, `public_key?`, `sign_public_key?` |
+| `shuttle_pair` | Pair devices via code with no manual fingerprint check (`create`/`accept` offline `SS1-...`, `host`/`join` LAN mutual) | `action`, `code?`, `name?`, `url?`, `pair_code?`, `ttl_minutes?` |
 | `shuttle_list` | List recent local sessions for a given agent | `agent` |
 | `shuttle_send_relay` | Upload an encrypted envelope to a relay (or queue offline if unreachable) | `bundle_path`, `relay_url`, `ttl_minutes?` |
 | `shuttle_fetch_relay` | Fetch an encrypted envelope using an 8-char one-time pickup code | `code`, `relay_url`, `target_agent`, `project_dir?`, `apply?`, `apply_diff?`, `passphrase?` |

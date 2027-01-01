@@ -7,6 +7,11 @@ import zlib from 'node:zlib';
 export const COMPRESS_THRESHOLD = 1024 * 1024; // 1 MB
 const HKDF_INFO = Buffer.from('session-shuttle-v1', 'utf8');
 const SCRYPT_OPTIONS = { N: 32768, r: 8, p: 1, maxmem: 128 * 1024 * 1024 };
+const X25519_SPKI_PREFIX = Buffer.from('302a300506032b656e032100', 'hex');
+const ED25519_SPKI_PREFIX = Buffer.from('302a300506032b6570032100', 'hex');
+const PAIR_CODE_PREFIX = 'SS1-';
+const PAIR_CODE_VERSION = 1;
+const PAIR_SHORT_ALPHABET = '23456789ABCDEFGHJKLMNPQRSTUVWXYZ';
 
 export function getShuttleHome() {
   return process.env.SHUTTLE_HOME || path.join(os.homedir(), '.shuttle');
@@ -148,12 +153,12 @@ export function getPublicIdentity({ rotate = false } = {}) {
 }
 
 // Contacts storage (~/.shuttle/contacts.json)
-function getContactsPath() {
-  return path.join(getShuttleHome(), 'contacts.json');
+function getContactsPath(home = getShuttleHome()) {
+  return path.join(home, 'contacts.json');
 }
 
-export function loadContacts() {
-  const p = getContactsPath();
+export function loadContacts(home = getShuttleHome()) {
+  const p = getContactsPath(home);
   if (!fs.existsSync(p)) {
     return {};
   }
@@ -168,14 +173,15 @@ export function loadContacts() {
   }
 }
 
-export function saveContacts(contacts) {
-  const p = getContactsPath();
+export function saveContacts(contacts, home = getShuttleHome()) {
+  const p = getContactsPath(home);
   ensureDir(path.dirname(p));
   fs.writeFileSync(p, JSON.stringify(contacts, null, 2), 'utf8');
 }
 
-export function manageContacts({ action, name, public_key, sign_public_key }) {
-  const contacts = loadContacts();
+export function manageContacts({ action, name, public_key, sign_public_key, _home = undefined }) {
+  const targetHome = _home || getShuttleHome();
+  const contacts = loadContacts(targetHome);
 
   if (action === 'list') {
     return {
@@ -206,7 +212,7 @@ export function manageContacts({ action, name, public_key, sign_public_key }) {
       added_at: new Date().toISOString(),
     };
     contacts[cleanName] = entry;
-    saveContacts(contacts);
+    saveContacts(contacts, targetHome);
     return { added: entry, contacts: Object.values(contacts) };
   }
 
@@ -220,7 +226,7 @@ export function manageContacts({ action, name, public_key, sign_public_key }) {
     }
     const removed = contacts[cleanName];
     delete contacts[cleanName];
-    saveContacts(contacts);
+    saveContacts(contacts, targetHome);
     return { removed, contacts: Object.values(contacts) };
   }
 
@@ -579,3 +585,159 @@ export function decryptOrParseBundle(rawText, { passphrase } = {}) {
 
   throw new Error('不支持的交接包格式');
 }
+
+// Pairing code helpers (zero manual fingerprint comparison)
+function clampUtf8(str, maxBytes = 64) {
+  let out = '';
+  let bytes = 0;
+  for (const ch of String(str || '').trim()) {
+    const len = Buffer.byteLength(ch, 'utf8');
+    if (bytes + len > maxBytes) break;
+    out += ch;
+    bytes += len;
+  }
+  return out;
+}
+
+export function normalizePairCode(code) {
+  return String(code || '')
+    .trim()
+    .replace(/[\s-]+/g, '')
+    .toUpperCase();
+}
+
+export function generatePairCode(length = 8) {
+  const bytes = crypto.randomBytes(length);
+  let raw = '';
+  for (let i = 0; i < length; i++) {
+    raw += PAIR_SHORT_ALPHABET[bytes[i] % PAIR_SHORT_ALPHABET.length];
+  }
+  return raw.length === 8 ? `${raw.slice(0, 4)}-${raw.slice(4)}` : raw;
+}
+
+function derivePairKey(pairCode, salt) {
+  const normalized = normalizePairCode(pairCode);
+  if (!normalized) {
+    throw new Error('配对码不能为空');
+  }
+  return crypto.scryptSync(`pair-v1:${normalized}`, salt, 32, SCRYPT_OPTIONS);
+}
+
+export function encryptWithPairCode(obj, pairCode) {
+  const salt = crypto.randomBytes(16);
+  const key = derivePairKey(pairCode, salt);
+  const plaintextBuf = Buffer.from(JSON.stringify(obj), 'utf8');
+  const { iv, tag, ciphertext } = aesGcmEncrypt(key, plaintextBuf);
+  return {
+    salt: salt.toString('base64'),
+    iv: iv.toString('base64'),
+    tag: tag.toString('base64'),
+    ciphertext: ciphertext.toString('base64'),
+  };
+}
+
+export function decryptWithPairCode(envelope, pairCode) {
+  if (!envelope || typeof envelope !== 'object' || !envelope.salt || !envelope.iv || !envelope.tag || !envelope.ciphertext) {
+    throw new Error('配对请求格式无效');
+  }
+  try {
+    const salt = Buffer.from(envelope.salt, 'base64');
+    const key = derivePairKey(pairCode, salt);
+    const plainBuf = aesGcmDecrypt(
+      key,
+      Buffer.from(envelope.iv, 'base64'),
+      Buffer.from(envelope.tag, 'base64'),
+      Buffer.from(envelope.ciphertext, 'base64')
+    );
+    return JSON.parse(plainBuf.toString('utf8'));
+  } catch {
+    throw new Error('配对码不匹配或数据已损坏');
+  }
+}
+
+export function createPairingCode({ name = null } = {}) {
+  const { identity } = getOrCreateIdentity();
+  const x25519Der = Buffer.from(identity.public_key, 'base64');
+  const ed25519Der = Buffer.from(identity.sign_public_key, 'base64');
+  if (x25519Der.length !== 44 || !x25519Der.subarray(0, 12).equals(X25519_SPKI_PREFIX)) {
+    throw new Error('本机 X25519 公钥格式不受配对码支持');
+  }
+  if (ed25519Der.length !== 44 || !ed25519Der.subarray(0, 12).equals(ED25519_SPKI_PREFIX)) {
+    throw new Error('本机 Ed25519 公钥格式不受配对码支持');
+  }
+  const cleanName = clampUtf8(name || os.hostname() || 'device', 64);
+  const nameBuf = Buffer.from(cleanName, 'utf8');
+  const header = Buffer.from([PAIR_CODE_VERSION]);
+  const nameLen = Buffer.from([nameBuf.length]);
+  const payload = Buffer.concat([
+    header,
+    x25519Der.subarray(12),
+    ed25519Der.subarray(12),
+    nameLen,
+    nameBuf,
+  ]);
+  const checksum = crypto.createHash('sha256').update(payload).digest().subarray(0, 4);
+  const pairing_code = PAIR_CODE_PREFIX + Buffer.concat([payload, checksum]).toString('base64url');
+  return {
+    pairing_code,
+    name: cleanName,
+    fingerprint: computeFingerprint(identity.public_key),
+    sign_fingerprint: computeFingerprint(identity.sign_public_key),
+  };
+}
+
+export function acceptPairingCode({ code, name = null } = {}) {
+  const trimmed = String(code || '').trim();
+  if (!trimmed.startsWith(PAIR_CODE_PREFIX)) {
+    throw new Error('配对码格式无效（需以 SS1- 开头）');
+  }
+  const encoded = trimmed.slice(PAIR_CODE_PREFIX.length);
+  if (!encoded || !/^[A-Za-z0-9_-]+$/.test(encoded)) {
+    throw new Error('配对码无效或已损坏：包含非法字符');
+  }
+  const raw = Buffer.from(encoded, 'base64url');
+  if (raw.length < 1 + 32 + 32 + 1 + 4) {
+    throw new Error('配对码无效或已损坏：长度不足');
+  }
+  const payload = raw.subarray(0, raw.length - 4);
+  const checksum = raw.subarray(raw.length - 4);
+  const expectedChecksum = crypto.createHash('sha256').update(payload).digest().subarray(0, 4);
+  if (!crypto.timingSafeEqual(checksum, expectedChecksum)) {
+    throw new Error('配对码无效或已损坏：校验失败');
+  }
+  const version = payload[0];
+  if (version !== PAIR_CODE_VERSION) {
+    throw new Error(`不支持的配对码版本：${version}`);
+  }
+  const x25519Raw = payload.subarray(1, 33);
+  const ed25519Raw = payload.subarray(33, 65);
+  const nameLen = payload[65];
+  if (payload.length !== 66 + nameLen) {
+    throw new Error('配对码无效或已损坏：名称字段长度不匹配');
+  }
+  const embeddedName = payload.subarray(66).toString('utf8').trim();
+  const public_key = Buffer.concat([X25519_SPKI_PREFIX, x25519Raw]).toString('base64');
+  const sign_public_key = Buffer.concat([ED25519_SPKI_PREFIX, ed25519Raw]).toString('base64');
+
+  // Validate reconstructed keys before trusting/persisting
+  validatePublicKey(public_key, 'x25519');
+  validatePublicKey(sign_public_key, 'ed25519');
+
+  const fp = computeFingerprint(public_key);
+  const contactName = (name && String(name).trim()) || embeddedName || `device-${fp.slice(0, 4)}`;
+  const { added } = manageContacts({
+    action: 'add',
+    name: contactName,
+    public_key,
+    sign_public_key,
+  });
+  const reply = createPairingCode();
+  return {
+    paired: true,
+    mode: 'offline_code',
+    contact: added,
+    reply_code: reply.pairing_code,
+    message: `已自动校验并添加联系人「${added.name}」，无需手动核对指纹。如需对方也添加本机，请将 reply_code 发给对方执行 shuttle_pair(action="accept")。`,
+  };
+}
+

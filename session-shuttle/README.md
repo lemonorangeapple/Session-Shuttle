@@ -76,18 +76,15 @@ args = ["/path/to/session-shuttle/src/server.mjs"]
 
 发布到 npm 后，可将 `node /path/to/session-shuttle/src/server.mjs` 替换为 `npx -y session-shuttle-mcp`。
 
-## 加密与联系人工作流
+## 加密与配对工作流（配对码，无需手动核对指纹）
 
-1. 两台设备分别调用 `shuttle_identity` 获取各自的 `public_key`、`sign_public_key` 以及指纹（`ABCD:EF01:2345:6789`）。
-2. 人工核对指纹后，在电脑上执行 `shuttle_contacts`：
-   ```json
-   {
-     "action": "add",
-     "name": "phone",
-     "public_key": "<手机 X25519 公钥>",
-     "sign_public_key": "<手机 Ed25519 签名公钥>"
-   }
-   ```
+1. **局域网双向配对（同一 Wi-Fi，一步完成）**：
+   - 电脑端：`shuttle_pair { action: "host", name: "desktop" }` → 得到 8 位配对码 / `pair_uri` 与二维码。
+   - 手机端：`shuttle_pair { action: "join", code: "<pair_uri>", name: "phone" }`（或传 `url` + `pair_code`）→ 双方通过配对码加密交换公钥并自动互加联系人。
+2. **离线 / 跨网络配对码**：
+   - 电脑端：`shuttle_pair { action: "create", name: "desktop" }` → 得到自带 SHA-256 校验的 `SS1-...` 配对码（及二维码）。
+   - 手机端：`shuttle_pair { action: "accept", code: "SS1-..." }` → 自动校验并添加联系人，同时返回 `reply_code` 供电脑端反向添加。
+   > 高安全场景下仍可选用 `shuttle_identity` + `shuttle_contacts` 人工核对指纹。
 3. 电脑打包：`shuttle_pack { agent: "opencode", project_dir: "...", encrypt_to_contact: "phone" }`。
 4. 传输：
    - **局域网**：`shuttle_serve { bundle_path }` → 手机扫码后 `shuttle_receive`。

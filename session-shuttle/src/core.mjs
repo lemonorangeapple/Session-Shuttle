@@ -5,13 +5,19 @@ import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import {
+  acceptPairingCode,
   computeBundleSha256,
+  createPairingCode,
   decryptOrParseBundle,
+  decryptWithPairCode,
   encryptBundle,
+  encryptWithPairCode,
   ensureDir,
+  generatePairCode,
   getContact,
   getOrCreateIdentity,
   getShuttleHome,
+  manageContacts,
   packPlaintextBundle,
 } from './crypto.mjs';
 import { renderQrAscii, renderQrSvgDataUrl } from './qr.mjs';
@@ -1457,3 +1463,288 @@ export async function manageOutbox({ action = 'list', id = null } = {}) {
   }
   throw new Error(`不支持的 outbox 操作：${action}（支持 list / retry / remove）`);
 }
+
+function tryRenderQr(content) {
+  try {
+    return {
+      qr_ascii: renderQrAscii(content),
+      qr_svg_data_url: renderQrSvgDataUrl(content),
+    };
+  } catch {
+    return { qr_ascii: null, qr_svg_data_url: null };
+  }
+}
+
+function parsePairUri(raw) {
+  const trimmed = String(raw || '').trim();
+  if (!trimmed.startsWith('shuttle://pair')) return null;
+  let parsed;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    throw new Error('配对链接格式无效');
+  }
+  const url = parsed.searchParams.get('url');
+  const pair_code = parsed.searchParams.get('code');
+  if (!url || !pair_code) {
+    throw new Error('配对链接缺少 url 或 code 参数');
+  }
+  return { url, pair_code };
+}
+
+async function hostLanPair({ name = null, port = 0, ttl_minutes = 10 } = {}) {
+  const hostHome = getShuttleHome();
+  const { identity } = getOrCreateIdentity();
+  const hostName = (name && String(name).trim()) || os.hostname() || 'desktop';
+  const pair_code = generatePairCode(8);
+  const ttlMs = Math.max(Number(ttl_minutes) || 10, 0.001) * 60_000;
+  const expiresAt = Date.now() + ttlMs;
+  const maxAttempts = 3;
+  const maxBodyBytes = 16 * 1024;
+  let attempts = 0;
+  let consumed = false;
+  let record;
+
+  const closeServer = () => {
+    clearTimeout(record.timer);
+    activeServers.delete(record);
+    try {
+      server.close();
+    } catch {
+      // ignore
+    }
+  };
+
+  const server = http.createServer((req, res) => {
+    const reqUrl = new URL(req.url || '/', `http://${req.headers.host || 'localhost'}`);
+    if (req.method !== 'POST' || reqUrl.pathname !== '/pair') {
+      res.writeHead(404, { 'Content-Type': 'application/json; charset=utf-8' });
+      res.end(JSON.stringify({ error: '无效的配对地址' }));
+      return;
+    }
+    if (consumed || Date.now() >= expiresAt) {
+      res.writeHead(410, { 'Content-Type': 'application/json; charset=utf-8' });
+      res.end(JSON.stringify({ error: '配对码已使用或已过期' }));
+      return;
+    }
+
+    const chunks = [];
+    let total = 0;
+    let aborted = false;
+    req.on('data', (chunk) => {
+      if (aborted) return;
+      total += chunk.length;
+      if (total > maxBodyBytes) {
+        aborted = true;
+        res.writeHead(413, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({ error: '配对请求过大' }));
+        req.destroy();
+        return;
+      }
+      chunks.push(chunk);
+    });
+
+    req.on('end', () => {
+      if (aborted) return;
+      if (consumed || Date.now() >= expiresAt) {
+        res.writeHead(410, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({ error: '配对码已使用或已过期' }));
+        return;
+      }
+      let body;
+      try {
+        body = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+      } catch {
+        res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({ error: '配对请求不是合法 JSON' }));
+        return;
+      }
+
+      let peer;
+      try {
+        peer = decryptWithPairCode(body, pair_code);
+      } catch {
+        attempts += 1;
+        if (attempts >= maxAttempts) {
+          consumed = true;
+          res.writeHead(403, { 'Content-Type': 'application/json; charset=utf-8' });
+          res.end(JSON.stringify({ error: '配对码错误次数过多，已关闭配对服务' }), closeServer);
+        } else {
+          res.writeHead(403, { 'Content-Type': 'application/json; charset=utf-8' });
+          res.end(JSON.stringify({ error: `配对码不匹配（剩余尝试次数：${maxAttempts - attempts}）` }));
+        }
+        return;
+      }
+
+      let added;
+      try {
+        const peerName = (peer?.name && String(peer.name).trim()) || 'peer-device';
+        const result = manageContacts({
+          action: 'add',
+          name: peerName,
+          public_key: peer.public_key,
+          sign_public_key: peer.sign_public_key,
+          _home: hostHome,
+        });
+        added = result.added;
+      } catch (err) {
+        res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({ error: err.message || '对方公钥无效' }));
+        return;
+      }
+
+      consumed = true;
+      const responseEnvelope = encryptWithPairCode(
+        {
+          name: hostName,
+          public_key: identity.public_key,
+          sign_public_key: identity.sign_public_key,
+        },
+        pair_code
+      );
+      const responseBody = JSON.stringify({ ...responseEnvelope, paired_contact: added.name });
+      res.writeHead(200, {
+        'Content-Type': 'application/json; charset=utf-8',
+        'Content-Length': Buffer.byteLength(responseBody),
+        'Cache-Control': 'no-store',
+      });
+      res.end(responseBody, closeServer);
+    });
+  });
+
+  await new Promise((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(port, '0.0.0.0', resolve);
+  });
+
+  const actualPort = server.address().port;
+  const lanIp = getLanIp();
+  const url = `http://${lanIp}:${actualPort}/pair`;
+  const local_url = `http://127.0.0.1:${actualPort}/pair`;
+  const pair_uri = `shuttle://pair?url=${encodeURIComponent(url)}&code=${encodeURIComponent(pair_code)}`;
+
+  const timer = setTimeout(() => {
+    consumed = true;
+    activeServers.delete(record);
+    server.close();
+  }, ttlMs);
+  if (typeof timer.unref === 'function') {
+    timer.unref();
+  }
+
+  record = { server, timer };
+  activeServers.add(record);
+
+  const qr = tryRenderQr(pair_uri);
+  return {
+    mode: 'lan_mutual',
+    url,
+    local_url,
+    pair_code,
+    pair_uri,
+    expires_at: new Date(expiresAt).toISOString(),
+    ...qr,
+    message: '已开启一次性局域网配对服务。对方只需提供 pair_uri（或 url + pair_code）执行 shuttle_pair(action="join")，双方即自动互加为受信任联系人，无需手动核对指纹。',
+  };
+}
+
+async function joinLanPair({ url = null, pair_code = null, code = null, name = null } = {}) {
+  const fromUri = parsePairUri(code);
+  const targetUrl = fromUri?.url || url;
+  const effectivePairCode = fromUri?.pair_code || pair_code;
+  if (!targetUrl || !effectivePairCode) {
+    throw new Error('join 配对需要提供 pair_uri（通过 code 参数）或同时提供 url 与 pair_code');
+  }
+
+  const { identity } = getOrCreateIdentity();
+  const localName = (name && String(name).trim()) || os.hostname() || 'peer';
+  const reqEnvelope = encryptWithPairCode(
+    {
+      name: localName,
+      public_key: identity.public_key,
+      sign_public_key: identity.sign_public_key,
+    },
+    effectivePairCode
+  );
+
+  let res;
+  try {
+    res = await fetch(targetUrl, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(reqEnvelope),
+    });
+  } catch (err) {
+    throw new Error(`连接配对服务失败：${err.message}`);
+  }
+
+  if (!res.ok) {
+    let detail = '';
+    try {
+      const errJson = await res.json();
+      detail = errJson?.error ? `：${errJson.error}` : '';
+    } catch {
+      // ignore
+    }
+    throw new Error(`配对失败（HTTP ${res.status}）${detail}`);
+  }
+
+  const respEnvelope = await res.json();
+  const peer = decryptWithPairCode(respEnvelope, effectivePairCode);
+  const contactName = (peer?.name && String(peer.name).trim()) || 'host-device';
+  const { added } = manageContacts({
+    action: 'add',
+    name: contactName,
+    public_key: peer.public_key,
+    sign_public_key: peer.sign_public_key,
+  });
+
+  return {
+    paired: true,
+    mode: 'lan_mutual',
+    contact: added,
+    message: `已与「${added.name}」自动完成双向配对，双方均已加入联系人列表，无需手动核对指纹。`,
+  };
+}
+
+export async function pairDevice({
+  action = 'create',
+  code = null,
+  name = null,
+  url = null,
+  pair_code = null,
+  port = 0,
+  ttl_minutes = 10,
+} = {}) {
+  if (action === 'create') {
+    const result = createPairingCode({ name });
+    const qr = tryRenderQr(result.pairing_code);
+    return {
+      mode: 'offline_code',
+      ...result,
+      ...qr,
+      message: '已生成配对码。将 pairing_code（或二维码）发给另一台设备，对方执行 shuttle_pair(action="accept", code=...) 即可自动校验并加入联系人，无需手动核对指纹。',
+    };
+  }
+
+  if (action === 'accept') {
+    if (code && String(code).trim().startsWith('shuttle://pair')) {
+      return await joinLanPair({ code, name });
+    }
+    return acceptPairingCode({ code, name });
+  }
+
+  if (action === 'host') {
+    return await hostLanPair({ name, port, ttl_minutes });
+  }
+
+  if (action === 'join') {
+    if (code && String(code).trim().startsWith('SS1-')) {
+      return acceptPairingCode({ code, name });
+    }
+    return await joinLanPair({ url, pair_code, code, name });
+  }
+
+  throw new Error(`不支持的配对操作：${action}（支持 create / accept / host / join）`);
+}
+

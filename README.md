@@ -21,6 +21,7 @@
 </p>
 
 <p align="center">
+  <a href="#发给-agent-帮你安装">一键让 Agent 安装</a> ·
   <a href="#快速上手">快速上手</a> ·
   <a href="#完整使用指南">使用指南</a> ·
   <a href="#整体架构">整体架构</a> ·
@@ -80,6 +81,25 @@ flowchart LR
 | **OpenCode 子会话树** | 动态探测 OpenCode SQLite 数据库（`node:sqlite`）递归导出子会话；schema 变化或 Node 18/20 环境下自动优雅降级。 |
 | **自动压缩与早段裁剪** | 超过 1 MB 自动 `gzip` 压缩后再加密/传输；可选 `summarize_old` 截断早期消息中过长的 tool 输出。 |
 | **跨 Agent 归一化兜底** | 同家支持原生导出/恢复，跨家或无原生 CLI 时自动退化为 `### role` 分段的 Markdown 上下文，交接不断链。 |
+
+## 发给 Agent 帮你安装
+
+不想手动配路径？直接复制下面这段话发给你正在使用的 Agent（OpenCode / Claude Code / Codex / DSH / dsh-Go），它会帮你自动克隆、自检并写好 MCP 配置：
+
+```text
+请帮我安装并接入 Session Shuttle MCP（仓库：https://github.com/lemonorangeapple/Session-Shuttle）：
+
+1. 检查本地 Node.js 版本（要求 >= 18，OpenCode SQLite 子会话树建议 >= 22）；如未安装请先提示我。
+2. 将仓库克隆到一个长期保留的目录（如 ~/Session-Shuttle；如果已存在则 git pull 更新）。
+3. 进入 <克隆目录>/session-shuttle，运行 node test/smoke.mjs 确认输出 SMOKE PASS（零运行时依赖，不需要执行 npm install）。
+4. 根据你当前所属的 Agent，使用 <克隆目录>/session-shuttle/src/server.mjs 的绝对路径帮我注册名为 session-shuttle 的本地 stdio MCP server：
+   - OpenCode：写入 ~/.config/opencode/opencode.json 的 mcp.session-shuttle（type: "local", command: ["node", "<绝对路径>"]）
+   - Claude Code：执行 claude mcp add session-shuttle -- node <绝对路径>
+   - Codex：写入 ~/.codex/config.toml 的 [mcp_servers.session-shuttle]（command = "node", args = ["<绝对路径>"]）
+   - DSH / dsh-Go：在 MCP 配置中添加 { "command": "node", "args": ["<绝对路径>"] }（如已安装 dsh-shuttle，请询问我 CLI 路径并填入 env.DSH_SHUTTLE_CLI）
+5. 修改现有配置前先保留原有其他 MCP 项，不要覆盖；绝不要读取或输出 ~/.shuttle/identity.json 中的私钥。
+6. 完成后告诉我修改了哪个配置文件，并提示我重载 MCP；无需手动核对公钥指纹，需要配对另一台设备时直接用 shuttle_pair 生成或接受配对码即可。
+```
 
 ## 快速上手
 
@@ -149,27 +169,35 @@ args = ["/path/to/Session-Shuttle/session-shuttle/src/server.mjs"]
 
 ## 完整使用指南
 
-### 第一步：两台设备首次配对（建立信任）
+### 第一步：两台设备首次配对（配对码，无需手动核对指纹）
 
-1. 在**电脑端**和**手机端（dsh-Go）**分别调用 `shuttle_identity`：
-   ```json
-   {}
-   ```
-   返回内容包含本机的：
-   - `public_key`（X25519 加密公钥）与 `fingerprint`（如 `ABCD:EF01:2345:6789`）
-   - `sign_public_key`（Ed25519 签名公钥）与 `sign_fingerprint`
-   > 私钥只保存在本机 `~/.shuttle/identity.json`（权限 `0600`），不会出现在返回值中。
+#### 方式 A：局域网双向配对（同一 Wi-Fi，一步完成）
 
-2. 人工核对两边指纹一致后，互加联系人（`shuttle_contacts`）。例如在**电脑端**添加手机：
+1. **电脑端**开启一次性配对服务（`shuttle_pair`）：
    ```json
-   {
-     "action": "add",
-     "name": "phone",
-     "public_key": "<手机的 public_key>",
-     "sign_public_key": "<手机的 sign_public_key>"
-   }
+   { "action": "host", "name": "desktop" }
    ```
-   在手机端同样添加名为 `desktop` 的联系人。之后可用 `{ "action": "list" }` 或 `{ "action": "remove", "name": "phone" }` 管理。
+   返回 8 位配对码 `pair_code`、一键配对链接 `pair_uri` 以及二维码。
+
+2. **手机端（dsh-Go）**加入配对：
+   ```json
+   { "action": "join", "code": "<pair_uri>", "name": "phone" }
+   ```
+   也可以传 `{ "action": "join", "url": "<url>", "pair_code": "XXXX-XXXX", "name": "phone" }`。双方会用配对码加密交换公钥并**自动互加为受信任联系人**（输错 3 次或成功一次后服务立即关闭）。
+
+#### 方式 B：离线 / 跨网络配对码（无需同局域网）
+
+1. **电脑端**生成自带 SHA-256 校验的 `SS1-...` 配对码：
+   ```json
+   { "action": "create", "name": "desktop" }
+   ```
+2. **手机端**直接粘贴配对码即可自动校验并添加联系人：
+   ```json
+   { "action": "accept", "code": "SS1-..." }
+   ```
+   返回值里的 `reply_code` 发回电脑端再执行一次 `accept`，即完成双向配对。
+
+> 私钥始终只保存在本机 `~/.shuttle/identity.json`（权限 `0600`）。如需高安全人工核对指纹，仍可手动使用 `shuttle_identity` + `shuttle_contacts`。
 
 ---
 
@@ -289,6 +317,7 @@ node session-shuttle/src/relay.mjs --port 8787 --host 0.0.0.0 --ttl 1800
 | `shuttle_context` | 返回归一化 Markdown 对话、留言、Git 状态及验签结果 | `bundle_path`, `passphrase?` |
 | `shuttle_identity` | 查看本机公钥与指纹，或 `rotate: true` 轮换密钥并备份 | `rotate?` |
 | `shuttle_contacts` | 管理受信任设备联系人（`add` / `list` / `remove`） | `action`, `name?`, `public_key?`, `sign_public_key?` |
+| `shuttle_pair` | 用配对码快速建立信任，无需手动核对指纹（`create`/`accept` 离线 `SS1-...`；`host`/`join` 局域网双向配对） | `action`, `code?`, `name?`, `url?`, `pair_code?`, `ttl_minutes?` |
 | `shuttle_list` | 列出指定 Agent 最近的本地 session | `agent` |
 | `shuttle_send_relay` | 上传加密信封到中转服务（不可达时自动加入离线队列） | `bundle_path`, `relay_url`, `ttl_minutes?` |
 | `shuttle_fetch_relay` | 使用 8 位一次性取件码从中转服务取回并解包 | `code`, `relay_url`, `target_agent`, `project_dir?`, `apply?`, `apply_diff?`, `passphrase?` |

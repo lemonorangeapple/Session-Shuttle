@@ -13,6 +13,7 @@ import {
   getHistory,
   manageOutbox,
   packSession,
+  pairDevice,
   receiveBundle,
   sendRelay,
   serveBundle,
@@ -95,7 +96,7 @@ async function testMcpStdioServer() {
   const names = listRes.result.tools.map((t) => t.name);
   for (const required of [
     'shuttle_pack', 'shuttle_serve', 'shuttle_receive', 'shuttle_unpack',
-    'shuttle_context', 'shuttle_identity', 'shuttle_list', 'shuttle_contacts',
+    'shuttle_context', 'shuttle_identity', 'shuttle_list', 'shuttle_contacts', 'shuttle_pair',
     'shuttle_send_relay', 'shuttle_fetch_relay', 'shuttle_outbox', 'shuttle_history',
   ]) {
     assert.ok(names.includes(required), `Missing MCP tool: ${required}`);
@@ -245,6 +246,97 @@ async function main() {
   const newC = getPublicIdentity({ rotate: true });
   assert.notEqual(oldC.public_key, newC.public_key);
   assert.ok(newC.rotated_backup && fs.existsSync(newC.rotated_backup));
+
+  // Pairing code flow (offline SS1- code + LAN one-time mutual pair)
+  const homePairA = path.join(tmpRoot, 'pair-a');
+  const homePairB = path.join(tmpRoot, 'pair-b');
+  const homePairBad = path.join(tmpRoot, 'pair-bad');
+
+  // Offline SS1- pairing code
+  setShuttleHome(homePairA);
+  const createdCode = await pairDevice({ action: 'create', name: 'my-desktop' });
+  assert.ok(createdCode.pairing_code.startsWith('SS1-'));
+  assert.ok(createdCode.qr_ascii && createdCode.qr_ascii.includes('█'));
+  assert.ok(!createdCode.pairing_code.includes('private_key'));
+
+  setShuttleHome(homePairB);
+  // Negative: tampered offline pairing code must fail checksum
+  const lastChar = createdCode.pairing_code.slice(-1);
+  const flippedChar = lastChar === 'A' ? 'B' : 'A';
+  const tamperedCode = createdCode.pairing_code.slice(0, -1) + flippedChar;
+  await assert.rejects(() => pairDevice({ action: 'accept', code: tamperedCode }), /配对码无效或已损坏/);
+
+  // Accept valid offline code + mutual accept via reply_code
+  const acceptedB = await pairDevice({ action: 'accept', code: createdCode.pairing_code });
+  assert.equal(acceptedB.paired, true);
+  assert.equal(acceptedB.contact.name, 'my-desktop');
+  assert.ok(acceptedB.reply_code.startsWith('SS1-'));
+
+  setShuttleHome(homePairA);
+  const acceptedA = await pairDevice({ action: 'accept', code: acceptedB.reply_code, name: 'my-phone' });
+  assert.equal(acceptedA.paired, true);
+  assert.equal(acceptedA.contact.name, 'my-phone');
+
+  // Verify encrypted handoff using contacts created solely via pairing codes
+  const pairedPack = await packSession({ agent: 'generic', session_file: openCodeFile, encrypt_to_contact: 'my-phone' });
+  setShuttleHome(homePairB);
+  const pairedUnpack = unpackBundle({ bundle_path: pairedPack.bundle_path, target_agent: 'generic' });
+  assert.equal(pairedUnpack.signature_status.trusted, true);
+  assert.equal(pairedUnpack.signature_status.contact_name, 'my-desktop');
+
+  // LAN mutual pairing: host + join (one-shot, both directions saved automatically)
+  const homeLanA = path.join(tmpRoot, 'lan-pair-a');
+  const homeLanB = path.join(tmpRoot, 'lan-pair-b');
+  setShuttleHome(homeLanA);
+  const hosted = await pairDevice({ action: 'host', name: 'office-pc', port: 0, ttl_minutes: 5 });
+  assert.match(hosted.pair_code, /^[2-9A-Z]{4}-[2-9A-Z]{4}$/);
+  assert.ok(hosted.pair_uri.startsWith('shuttle://pair?'));
+  assert.ok(hosted.qr_ascii && hosted.qr_ascii.includes('█'));
+
+  // Negative: wrong pair_code rejected (403)
+  setShuttleHome(homePairBad);
+  await assert.rejects(
+    () => pairDevice({ action: 'join', url: hosted.local_url, pair_code: '2222-2222', name: 'attacker' }),
+    /HTTP 403/
+  );
+
+  // Valid join via local_url + pair_code (lowercase without hyphen tests normalization)
+  setShuttleHome(homeLanB);
+  const joinedB = await pairDevice({
+    action: 'join',
+    url: hosted.local_url,
+    pair_code: hosted.pair_code.replace('-', '').toLowerCase(),
+    name: 'oneplus-phone',
+  });
+  assert.equal(joinedB.paired, true);
+  assert.equal(joinedB.contact.name, 'office-pc');
+
+  setShuttleHome(homeLanA);
+  const lanContactsA = manageContacts({ action: 'list' }).contacts;
+  assert.equal(lanContactsA.length, 1);
+  assert.equal(lanContactsA[0].name, 'oneplus-phone');
+
+  // Replay after success must fail (server closed)
+  setShuttleHome(homePairBad);
+  await assert.rejects(
+    () => pairDevice({ action: 'join', url: hosted.local_url, pair_code: hosted.pair_code, name: 'late' }),
+    /HTTP 410|连接配对服务失败/
+  );
+
+  // Lockout after 3 wrong attempts
+  setShuttleHome(homeLanA);
+  const hostedLock = await pairDevice({ action: 'host', name: 'lock-pc', port: 0, ttl_minutes: 5 });
+  setShuttleHome(homePairBad);
+  for (let i = 0; i < 3; i++) {
+    await assert.rejects(
+      () => pairDevice({ action: 'join', url: hostedLock.local_url, pair_code: '2222-2222', name: 'brute' }),
+      /HTTP 403/
+    );
+  }
+  await assert.rejects(
+    () => pairDevice({ action: 'join', url: hostedLock.local_url, pair_code: hostedLock.pair_code, name: 'after-lock' }),
+    /HTTP 410|连接配对服务失败/
+  );
 
   // --- Stage B: QR serve (one-time + TTL), path_map, git consistency, OpenCode SQLite tree, compression ---
   setShuttleHome(homeA);

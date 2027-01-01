@@ -8,6 +8,7 @@ import {
   listSessions,
   manageOutbox,
   packSession,
+  pairDevice,
   receiveBundle,
   sendRelay,
   serveBundle,
@@ -135,6 +136,23 @@ const TOOLS = [
     },
   },
   {
+    name: 'shuttle_pair',
+    description: '使用配对码快速建立设备信任（无需手动核对指纹）：create/accept 生成或接受离线 SS1-... 配对码（自带 SHA-256 校验）；host/join 开启或加入一次性局域网双向配对（8 位配对码加密交换密钥，一步互加联系人）',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        action: { type: 'string', enum: ['create', 'accept', 'host', 'join'], description: '配对动作：create / accept（离线配对码）或 host / join（局域网双向配对）' },
+        code: { type: 'string', description: 'accept/join 使用：SS1-... 离线配对码或 shuttle://pair?... 配对链接' },
+        name: { type: 'string', description: '可选：本机名称（create/host/join）或联系人别名（accept）' },
+        url: { type: 'string', description: '可选：join 时的局域网配对 URL' },
+        pair_code: { type: 'string', description: '可选：join 时的 8 位局域网配对码' },
+        port: { type: 'number', description: '可选：host 监听端口（默认 0 随机端口）' },
+        ttl_minutes: { type: 'number', description: '可选：host 有效期（分钟，默认 10）' },
+      },
+      required: ['action'],
+    },
+  },
+  {
     name: 'shuttle_send_relay',
     description: '将已加密的交接包上传到中转服务器并返回 8 位一次性取件码；不可达时自动加入离线队列',
     inputSchema: {
@@ -207,6 +225,8 @@ async function callTool(name, args = {}) {
       return await listSessions(args.agent);
     case 'shuttle_contacts':
       return manageContacts(args);
+    case 'shuttle_pair':
+      return await pairDevice(args);
     case 'shuttle_send_relay':
       return await sendRelay(args);
     case 'shuttle_fetch_relay':

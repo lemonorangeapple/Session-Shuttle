@@ -114,3 +114,24 @@ Returns `201 Created`:
 Case-insensitive lookup using an 8-character ambiguity-free alphabet (`23456789ABCDEFGHJKLMNPQRSTUVWXYZ`).
 - If valid and unexpired: deletes the entry immediately and returns `200 OK` with raw ciphertext JSON and `Cache-Control: no-store`.
 - Otherwise: returns `404 Not Found`.
+
+## 5. Pairing Code Protocol (`shuttle_pair`)
+
+To eliminate manual fingerprint comparison and copying two base64 SPKI keys, Session Shuttle provides two automatic pairing modes:
+
+### 5.1 Offline Pairing Code (`SS1-...`)
+
+```text
+payload  = version(1B=0x01) || x25519_raw(32B) || ed25519_raw(32B) || name_len(1B) || name_utf8(<=64B)
+checksum = SHA-256(payload)[0..3]  (4 bytes, constant-time verified)
+code     = "SS1-" + base64url(payload || checksum)
+```
+
+`accept` verifies the checksum, reconstructs the fixed 12-byte ASN.1 SPKI DER headers for X25519 (`302a300506032b656e032100`) and Ed25519 (`302a300506032b6570032100`), validates both keys, adds the contact, and returns a reciprocal `reply_code`.
+
+### 5.2 One-Time LAN Mutual Pairing (`POST /pair`)
+
+1. Host generates a random 8-character code (`XXXX-XXXX` from `23456789ABCDEFGHJKLMNPQRSTUVWXYZ`) and opens a single-use HTTP listener advertising `shuttle://pair?url=<url>&code=<code>` (with ASCII/SVG QR code).
+2. Joiner derives a 256-bit key via `scrypt("pair-v1:" + normalize(code), salt, N=32768, r=8, p=1, maxmem=128MB)` and sends its `{ name, public_key, sign_public_key }` encrypted with `AES-256-GCM` (`{ salt, iv, tag, ciphertext }`).
+3. Host decrypts and saves the joiner (closing immediately after 3 failed attempts to block brute force), replies with its own identity encrypted under the same pairing code with a fresh salt/IV, and shuts down the listener.
+
