@@ -54,6 +54,7 @@ function makeGitRepo(dir, name = 'repo') {
   runGit(['init'], repoDir);
   runGit(['config', 'user.email', 'test@example.com'], repoDir);
   runGit(['config', 'user.name', 'Test User'], repoDir);
+  runGit(['config', 'core.autocrlf', 'false'], repoDir);
   fs.writeFileSync(path.join(repoDir, 'app.txt'), 'line1\nline2\n', 'utf8');
   runGit(['add', '.'], repoDir);
   runGit(['commit', '-m', 'init'], repoDir);
@@ -274,7 +275,7 @@ async function main() {
   // Git consistency checks: synced, behind, diverged/dirty, apply_diff false vs true
   const repoMain = makeGitRepo(tmpRoot, 'git-main');
   const repoClone = path.join(tmpRoot, 'git-clone');
-  runGit(['clone', repoMain, repoClone], tmpRoot);
+  runGit(['clone', '-c', 'core.autocrlf=false', repoMain, repoClone], tmpRoot);
   runGit(['config', 'user.email', 'test@example.com'], repoClone);
   runGit(['config', 'user.name', 'Test User'], repoClone);
 
@@ -290,12 +291,12 @@ async function main() {
   const gitOk = unpackBundle({ bundle_path: gitPacked.bundle_path, target_agent: 'generic', project_dir: repoClone, apply: true, apply_diff: false });
   assert.equal(gitOk.git_check.status, 'ok');
   assert.equal(gitOk.git_check.diff_status, 'available');
-  assert.equal(fs.readFileSync(path.join(repoClone, 'app.txt'), 'utf8'), 'line1\nline2\n');
+  assert.equal(fs.readFileSync(path.join(repoClone, 'app.txt'), 'utf8').replace(/\r\n/g, '\n'), 'line1\nline2\n');
 
   // apply=true && apply_diff=true applies diff
   const gitApplied = unpackBundle({ bundle_path: gitPacked.bundle_path, target_agent: 'generic', project_dir: repoClone, apply: true, apply_diff: true });
   assert.equal(gitApplied.git_check.diff_status, 'applied');
-  assert.equal(fs.readFileSync(path.join(repoClone, 'app.txt'), 'utf8'), 'line1\nline2-edited\n');
+  assert.equal(fs.readFileSync(path.join(repoClone, 'app.txt'), 'utf8').replace(/\r\n/g, '\n'), 'line1\nline2-edited\n');
 
   // Restore repoClone, commit on repoMain -> behind
   runGit(['checkout', '--', 'app.txt'], repoClone);
