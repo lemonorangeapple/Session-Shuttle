@@ -80,7 +80,7 @@ flowchart LR
 | **Git 一致性检查** | 自动检测 `ok` / `behind` / `ahead` / `diverged` / `dirty` 状态；默认绝不改代码，仅在显式 `apply=true` 且 `apply_diff=true` 时才应用 diff。 |
 | **完整工作区聚合** | `shuttle_workspaces` 在分组前完整扫描各 Agent（OpenCode V2/V1 SQLite `project` 表、DSH `v4 zstd`/`workspace.json`/SQLite、Codex `state_*.sqlite`+`session_index.jsonl`、Claude Code 排除 `subagents/` 独立计数），避免截断遗漏工作区。 |
 | **原生 SQLite 直写** | `shuttle_sync_pull` / `shuttle_unpack` 直接写入 OpenCode SQLite（V2 `session_v2`/`session_message`/`event_sequence` 或 V1 `session`/`message`/`part` + `project` 对齐 + 子会话树 + ID 冲突重映射）、Codex `state_*.sqlite` `threads` 索引及 DSH `sessions.sqlite`（写入前自动备份 + `BEGIN IMMEDIATE` 事务回滚）。 |
-| **DSH-Go 原生 `v4` 导入** | 默认直接写入合规多帧带校验和的 `session.v4.jsonl.zstd` + `session.lock`（Frame 0 单行 header 无 `null`、合法 `assistant/message` `data.stream` 且 `dt: []`、外部 `system` 转 `user/message`、大体积 base64 自动瘦身、墓碑检查、`workspace.json` 备份登记与读回自校验）。 |
+| **DSH-Go 原生 `v4` 导入** | 默认直接写入合规多帧带校验和的 `session.v4.jsonl.zstd` + `session.lock`（Frame 0 单行 header 无 `null`、surface node 0 占位 `system/message` 保障续聊、合法 `assistant/message` `data.stream` 且 `dt: []`、外部 `system` 转 `user/message`、大体积 base64 自动瘦身、墓碑检查、`workspace.json` 备份登记与读回自校验）。 |
 | **自动压缩与早段裁剪** | 超过 1 MB 自动 `gzip` 压缩后再加密/传输；可选 `summarize_old` 截断早期消息中过长的 tool 输出。 |
 | **按需交接文档** | 默认不再生成 `.shuttle/handoff.md` 交接文档（`write_handoff: false`），仅在用户显式传入 `write_handoff: true` 时才写入。 |
 

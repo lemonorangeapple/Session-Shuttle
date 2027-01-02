@@ -147,6 +147,7 @@ export function buildDshV4Events({
     }
   }
 
+  let emittedSurfaceHead = false;
   let turnOpen = false;
   let stepOpen = false;
   const closeStep = () => {
@@ -164,6 +165,42 @@ export function buildDshV4Events({
   };
 
   for (const msg of normalized) {
+    if (!emittedSurfaceHead) {
+      push('turn/start', {});
+      turnOpen = true;
+      push('step/start', {});
+      stepOpen = true;
+      push(
+        'system/message',
+        {
+          turn: 1,
+          step: 1,
+          message: {
+            role: 'system',
+            id: crypto.randomUUID(),
+            content: [],
+            source: { kind: 'system-prompt', sections: [] },
+          },
+        },
+        { surfaceOp: 'append' }
+      );
+      emittedSurfaceHead = true;
+      if (msg.role === 'user') {
+        push(
+          'user/message',
+          {
+            id: crypto.randomUUID(),
+            role: 'user',
+            content: [{ type: 'text', text: msg.text }],
+            source: { kind: 'user' },
+          },
+          { surfaceOp: 'append' }
+        );
+        closeStep();
+        continue;
+      }
+    }
+
     if (msg.role === 'user') {
       if (turnOpen) closeTurn();
       push('turn/start', {});
@@ -272,12 +309,23 @@ export function verifyDshV4File(filePath, expectedSessionId = null) {
     throw new Error('DSH v4 校验失败：解压后内容为空');
   }
   const events = lines.slice(1).map((l) => JSON.parse(l));
+  let firstSurfaceEvent = null;
   for (let i = 0; i < events.length; i++) {
     const ev = events[i];
     if (ev.seq !== i) {
       throw new Error(`DSH v4 校验失败：事件 seq 不连续（期望 ${i}，实际 ${ev.seq}）`);
     }
-    if (ev.type === 'user/message') {
+    if (!firstSurfaceEvent && (ev.type === 'system/message' || ev.type === 'user/message' || ev.type === 'assistant/message')) {
+      firstSurfaceEvent = ev;
+    }
+    if (ev.type === 'system/message') {
+      if (ev.surfaceOp !== 'append') throw new Error(`DSH v4 校验失败：system/message seq=${i} 缺少 surfaceOp: "append"`);
+      if (!ev.data?.message?.id) throw new Error(`DSH v4 校验失败：system/message seq=${i} 缺少 data.message.id`);
+      if (ev.data?.message?.role !== 'system') throw new Error(`DSH v4 校验失败：system/message seq=${i} role 必须为 system`);
+      if (ev.data?.message?.source?.kind !== 'system-prompt') {
+        throw new Error(`DSH v4 校验失败：system/message seq=${i} source.kind 必须为 system-prompt`);
+      }
+    } else if (ev.type === 'user/message') {
       if (ev.surfaceOp !== 'append') throw new Error(`DSH v4 校验失败：user/message seq=${i} 缺少 surfaceOp: "append"`);
       if (!ev.data?.id) throw new Error(`DSH v4 校验失败：user/message seq=${i} 缺少 data.id`);
     } else if (ev.type === 'assistant/message') {
@@ -299,6 +347,9 @@ export function verifyDshV4File(filePath, expectedSessionId = null) {
         throw new Error(`DSH v4 校验失败：日志事件 ${ev.type} seq=${i} 不得携带 surface metadata`);
       }
     }
+  }
+  if (firstSurfaceEvent && firstSurfaceEvent.type !== 'system/message') {
+    throw new Error('DSH v4 校验失败：surface node 0 必须是 system/message（否则续聊报错）');
   }
   return { ok: true, header, eventCount: events.length };
 }
@@ -400,6 +451,14 @@ export function importDshNativeV4({
   const writeInfo = writeDshV4Zstd(outFile, header, events);
   const verify = verifyDshV4File(outFile, sessionId);
   const wsReg = registerDshWorkspace({ dshHome, targetProject: resolvedCwd, sessionId });
+
+  // Clean stale projection cache if present so DSH-Go rebuilds it cleanly
+  const projCacheFile = path.join(dshHome, 'storages', 'session_projcache', 'sessions', `${sessionId}.json`);
+  try {
+    if (fs.existsSync(projCacheFile)) fs.unlinkSync(projCacheFile);
+  } catch {
+    // best effort
+  }
 
   return {
     imported: true,

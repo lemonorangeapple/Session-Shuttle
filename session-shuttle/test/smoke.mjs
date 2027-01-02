@@ -1137,8 +1137,21 @@ async function main() {
     assert.equal(dshHeader.cwd, path.resolve(targetDshNative));
     assert.ok(Object.values(dshHeader).every((v) => v !== null));
 
-    // Verify events: system -> user/message, base64 slimmed, assistant/message stream dt:[]
+    // Verify events: protected system/message head at surface node 0, external system -> user/message, base64 slimmed, assistant/message stream dt:[]
     const fullDshLines = decompressDshZstdFile(pulledDsh.import_result.written_path).trim().split('\n').slice(1).map((l) => JSON.parse(l));
+    assert.equal(fullDshLines[0].type, 'turn/start');
+    assert.equal(fullDshLines[1].type, 'step/start');
+    assert.equal(fullDshLines[2].type, 'system/message');
+    assert.equal(fullDshLines[2].surfaceOp, 'append');
+    assert.equal(fullDshLines[2].data.turn, 1);
+    assert.equal(fullDshLines[2].data.step, 1);
+    assert.equal(fullDshLines[2].data.message.role, 'system');
+    assert.ok(fullDshLines[2].data.message.id);
+    assert.deepEqual(fullDshLines[2].data.message.content, []);
+    assert.deepEqual(fullDshLines[2].data.message.source, { kind: 'system-prompt', sections: [] });
+    const firstSurface = fullDshLines.find((e) => e.type === 'system/message' || e.type === 'user/message' || e.type === 'assistant/message');
+    assert.equal(firstSurface.type, 'system/message');
+
     const userEvs = fullDshLines.filter((e) => e.type === 'user/message');
     const asstEvs = fullDshLines.filter((e) => e.type === 'assistant/message');
     assert.ok(userEvs.length >= 2);
