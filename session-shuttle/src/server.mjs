@@ -18,7 +18,7 @@ import {
   unpackBundleWithWorkspace,
 } from './core.mjs';
 import { getPublicIdentity, manageContacts } from './crypto.mjs';
-import { PROMPTS, getPrompt } from './prompts.mjs';
+import { PROMPTS, getPrompt, installSlashCommands } from './prompts.mjs';
 
 const SERVER_INFO = {
   name: 'session-shuttle-mcp',
@@ -299,6 +299,19 @@ const TOOLS = [
       },
     },
   },
+  {
+    name: 'shuttle_install_commands',
+    description: '将内置的 5 个 MCP Prompts 斜杠命令（/shuttle-workspaces、/shuttle-push、/shuttle-pull、/shuttle-pair、/shuttle-status）一键写入目标 Agent 的 skills 目录（默认 DSH/dsh-Go 的 <DSH_HOME>/skills/），解决 DSH 不消费 MCP prompts 的问题；也支持 action="uninstall" 安全卸载',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        action: { type: 'string', enum: ['install', 'uninstall'], description: '可选：install（默认）或 uninstall' },
+        target: { type: 'string', enum: ['dsh', 'claude-code', 'codex', 'opencode'], description: '可选：目标 agent（默认 dsh）' },
+        target_dir: { type: 'string', description: '可选：自定义 skills 目录路径（覆盖默认目录）' },
+        overwrite: { type: 'boolean', description: '可选：是否覆盖已存在的同名文件（默认 true）' },
+      },
+    },
+  },
 ];
 
 async function callTool(name, args = {}) {
@@ -335,6 +348,8 @@ async function callTool(name, args = {}) {
       return await manageOutbox(args);
     case 'shuttle_history':
       return getHistory(args);
+    case 'shuttle_install_commands':
+      return installSlashCommands(args);
     default:
       throw new Error(`未知工具：${name}`);
   }

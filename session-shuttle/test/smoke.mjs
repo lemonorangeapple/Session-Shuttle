@@ -40,6 +40,7 @@ import {
   readShp1Header,
 } from '../src/crypto.mjs';
 import { createRelayServer } from '../src/relay.mjs';
+import { installSlashCommands } from '../src/prompts.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const serverScript = path.join(__dirname, '..', 'src', 'server.mjs');
@@ -130,10 +131,29 @@ async function testMcpStdioServer() {
     'shuttle_workspaces', 'shuttle_sync_push', 'shuttle_sync_pull',
     'shuttle_pack', 'shuttle_serve', 'shuttle_receive', 'shuttle_unpack',
     'shuttle_context', 'shuttle_identity', 'shuttle_list', 'shuttle_contacts', 'shuttle_pair',
-    'shuttle_send_relay', 'shuttle_fetch_relay', 'shuttle_outbox', 'shuttle_history',
+    'shuttle_send_relay', 'shuttle_fetch_relay', 'shuttle_outbox', 'shuttle_history', 'shuttle_install_commands',
   ]) {
     assert.ok(names.includes(required), `Missing MCP tool: ${required}`);
   }
+
+  // Test shuttle_install_commands install & safe uninstall (does not delete unrelated user skills)
+  const tmpDshHome = path.join(tmpRoot, 'dsh-cmd-install-test');
+  const customSkillDir = path.join(tmpDshHome, 'skills', 'my-custom-skill');
+  fs.mkdirSync(customSkillDir, { recursive: true });
+  fs.writeFileSync(path.join(customSkillDir, 'SKILL.md'), '# custom skill\n', 'utf8');
+  const prevDshHome = process.env.DSH_HOME;
+  process.env.DSH_HOME = tmpDshHome;
+  const instRes = installSlashCommands({ action: 'install', target: 'dsh' });
+  assert.equal(instRes.commands.length, 5);
+  assert.ok(instRes.commands.every((c) => c.status === 'installed' && fs.existsSync(c.path)));
+  const sampleSkill = fs.readFileSync(path.join(tmpDshHome, 'skills', 'shuttle-push', 'SKILL.md'), 'utf8');
+  assert.ok(sampleSkill.startsWith('---\nname: shuttle-push\n'));
+  assert.ok(sampleSkill.includes('generated-by: session-shuttle-mcp'));
+  const uninstRes = installSlashCommands({ action: 'uninstall', target: 'dsh' });
+  assert.ok(uninstRes.commands.every((c) => c.status === 'removed' && !fs.existsSync(c.path)));
+  assert.ok(fs.existsSync(path.join(customSkillDir, 'SKILL.md')), 'Unrelated user skill must remain untouched');
+  if (prevDshHome === undefined) delete process.env.DSH_HOME;
+  else process.env.DSH_HOME = prevDshHome;
 
   const idRes = await sendReq(3, 'tools/call', { name: 'shuttle_identity', arguments: {} });
   assert.ok(!idRes.result.isError);

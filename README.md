@@ -99,8 +99,11 @@ flowchart LR
    - Claude Code：执行 claude mcp add session-shuttle -- node <绝对路径>
    - Codex：写入 ~/.codex/config.toml 的 [mcp_servers.session-shuttle]（command = "node", args = ["<绝对路径>"]）
    - DSH / dsh-Go：在 MCP 配置中添加 { "command": "node", "args": ["<绝对路径>"] }（如已安装 dsh-shuttle，请询问我 CLI 路径并填入 env.DSH_SHUTTLE_CLI）
-5. 修改现有配置前先保留原有其他 MCP 项，不要覆盖；绝不要读取或输出 ~/.shuttle/identity.json 中的私钥。
-6. 完成后告诉我修改了哪个配置文件，并提示我重载 MCP；重载后可直接使用 MCP Prompts 斜杠命令（`shuttle-workspaces` / `shuttle-push` / `shuttle-pull` / `shuttle-pair` / `shuttle-status`）。
+5. 如果当前 Agent 是 **DSH / dsh-Go**（或其他仅通过 skills 目录显示 `/` 命令的客户端），在 `<克隆目录>/session-shuttle` 下执行：
+   `node -e "import('./src/prompts.mjs').then(m => console.log(JSON.stringify(m.installSlashCommands({ target: 'dsh' }), null, 2)))"`
+   （或在重载 MCP 后直接调用 `shuttle_install_commands({ target: "dsh" })`），即可在对话框输入 `/` 看到 `/shuttle-workspaces`、`/shuttle-push`、`/shuttle-pull`、`/shuttle-pair`、`/shuttle-status`。
+6. 修改现有配置前先保留原有其他 MCP 项，不要覆盖；绝不要读取或输出 ~/.shuttle/identity.json 中的私钥。
+7. 完成后告诉我修改了哪个配置文件，并提示我重载 MCP。
 ```
 
 ## 快速上手
@@ -378,10 +381,11 @@ node session-shuttle/src/relay.mjs --port 8787 --host 0.0.0.0 --ttl 1800
 | `shuttle_fetch_relay` | 使用一次性取件码从中转服务取回会话（及可选项目流）并解包 | `code`, `workspace_code?`, `relay_url`, `target_agent?`, `project_dir?`, `extract_dir?`, `db_path?`, `overwrite?`, `apply?`, `apply_diff?`, `passphrase?`, `write_handoff?` |
 | `shuttle_outbox` | 查看、重试或移除离线待发队列项 | `action?`, `id?` |
 | `shuttle_history` | 查询 `~/.shuttle/history.jsonl` 交接元数据 | `limit?`, `direction?`, `agent?` |
+| `shuttle_install_commands` | 将 5 个内置斜杠命令一键写入 `<DSH_HOME>/skills/`（解决 DSH 不消费 MCP prompts 的问题） | `action?`, `target?`, `target_dir?`, `overwrite?` |
 
 ## MCP 斜杠命令工作流
 
-`session-shuttle` MCP Server 内置了标准 **MCP Prompts**（`prompts/list` & `prompts/get`），接入 MCP 后无需额外安装 Skill 即可直接使用：
+`session-shuttle` MCP Server 内置了标准 **MCP Prompts**（`prompts/list` & `prompts/get`）：
 
 | 斜杠命令（MCP Prompt） | 参数 | 工作流 |
 |---|---|---|
@@ -392,7 +396,8 @@ node session-shuttle/src/relay.mjs --port 8787 --host 0.0.0.0 --ttl 1800
 | `shuttle-status` | — | 汇总本机指纹、联系人、离线队列与最近交接历史 |
 
 - **Claude Code**：接入 MCP 后直接输入 `/mcp__session-shuttle__shuttle-push` 等提示词命令。
-- **OpenCode / Codex / DSH / dsh-Go**：在支持 MCP Prompts 的客户端中直接选择对应 prompt 即可执行。
+- **DSH / dsh-Go**：由于内置 `@deepseek-ai/dsh-mcp-client` 目前仅桥接 `tools`、不消费 MCP `prompts`，调用一次 `shuttle_install_commands({ target: "dsh" })`（已写入上方安装步骤）即可自动生成 `<DSH_HOME>/skills/shuttle-*/SKILL.md`，输入框键入 `/` 立即生效；也支持 `action: "uninstall"` 安全卸载。
+- **OpenCode / Codex**：支持 MCP Prompts 的客户端可直接使用；否则也可调用 `shuttle_install_commands({ target: "opencode" | "codex" })` 生成 `/` 命令。
 
 ## Agent 兼容性
 

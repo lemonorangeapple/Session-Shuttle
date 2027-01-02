@@ -97,8 +97,11 @@ Please install and configure Session Shuttle MCP for me (repo: https://github.co
    - Claude Code: run `claude mcp add session-shuttle -- node <abs-path>`
    - Codex: add `[mcp_servers.session-shuttle]` in `~/.codex/config.toml` (`command = "node"`, `args = ["<abs-path>"]`)
    - DSH / dsh-Go: add `{ "command": "node", "args": ["<abs-path>"] }` to the MCP config (ask for `env.DSH_SHUTTLE_CLI` if `dsh-shuttle` is installed)
-5. Never read, print, or share private keys from `~/.shuttle/identity.json`.
-6. When done, tell me which config file was updated and remind me to reload MCP. No manual fingerprint check is needed — when I want to link another device, just use `shuttle_pair` with a pairing code.
+5. For **DSH / dsh-Go** (whose built-in MCP client only bridges `tools` and does not consume MCP `prompts`), run inside `<clone-dir>/session-shuttle`:
+   `node -e "import('./src/prompts.mjs').then(m => console.log(JSON.stringify(m.installSlashCommands({ target: 'dsh' }), null, 2)))"`
+   (or call `shuttle_install_commands({ target: "dsh" })` after reloading MCP) so `/shuttle-workspaces`, `/shuttle-push`, `/shuttle-pull`, `/shuttle-pair`, and `/shuttle-status` appear in DSH's `/` menu.
+6. Never read, print, or share private keys from `~/.shuttle/identity.json`.
+7. When done, tell me which config file was updated and remind me to reload MCP. No manual fingerprint check is needed — when I want to link another device, just use `shuttle_pair` with a pairing code.
 ```
 
 ## Quick Start

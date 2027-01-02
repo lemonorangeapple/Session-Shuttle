@@ -1,3 +1,7 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+
 export const PROMPTS = [
   {
     name: 'shuttle-workspaces',
@@ -211,5 +215,113 @@ export function getPrompt(name, args = {}) {
         },
       },
     ],
+  };
+}
+
+const GENERATED_MARKER = '<!-- generated-by: session-shuttle-mcp -->';
+
+function resolveSkillsDir(target, targetDir) {
+  if (targetDir) return path.resolve(targetDir);
+  if (target === 'dsh') {
+    return path.join(process.env.DSH_HOME || path.join(os.homedir(), '.dsh'), 'skills');
+  }
+  if (target === 'claude-code') {
+    return path.join(process.env.CLAUDE_HOME || path.join(os.homedir(), '.claude'), 'skills');
+  }
+  if (target === 'codex') {
+    return path.join(process.env.CODEX_HOME || path.join(os.homedir(), '.codex'), 'skills');
+  }
+  if (target === 'opencode') {
+    return path.join(process.env.OPENCODE_CONFIG_DIR || path.join(os.homedir(), '.config', 'opencode'), 'skills');
+  }
+  throw new Error(`不支持的目标 agent：${target}（可选：dsh / claude-code / codex / opencode）`);
+}
+
+function renderSkillMarkdown(promptDef) {
+  const body = buildPromptText(promptDef.name, {});
+  const argsSection =
+    Array.isArray(promptDef.arguments) && promptDef.arguments.length > 0
+      ? [
+          '',
+          '## 可选参数（在对话中直接说明即可）',
+          ...promptDef.arguments.map((a) => `- \`${a.name}\`：${a.description}`),
+        ].join('\n')
+      : '';
+  return [
+    '---',
+    `name: ${promptDef.name}`,
+    `description: ${JSON.stringify(promptDef.description)}`,
+    '---',
+    '',
+    GENERATED_MARKER,
+    '',
+    `# /${promptDef.name}`,
+    '',
+    body,
+    argsSection,
+    '',
+  ].join('\n');
+}
+
+export function installSlashCommands({
+  action = 'install',
+  target = 'dsh',
+  target_dir = null,
+  overwrite = true,
+} = {}) {
+  if (action !== 'install' && action !== 'uninstall') {
+    throw new Error(`不支持的 action：${action}（可选：install / uninstall）`);
+  }
+  if (!['dsh', 'claude-code', 'codex', 'opencode'].includes(target)) {
+    throw new Error(`不支持的目标 agent：${target}（可选：dsh / claude-code / codex / opencode）`);
+  }
+
+  const skillsDir = resolveSkillsDir(target, target_dir);
+  const commands = [];
+
+  if (action === 'install') {
+    fs.mkdirSync(skillsDir, { recursive: true });
+    for (const p of PROMPTS) {
+      const cmdDir = path.join(skillsDir, p.name);
+      const skillFile = path.join(cmdDir, 'SKILL.md');
+      if (fs.existsSync(skillFile) && !overwrite) {
+        commands.push({ name: p.name, path: skillFile, status: 'skipped' });
+        continue;
+      }
+      fs.mkdirSync(cmdDir, { recursive: true });
+      fs.writeFileSync(skillFile, renderSkillMarkdown(p), 'utf8');
+      commands.push({ name: p.name, path: skillFile, status: 'installed' });
+    }
+    return {
+      action,
+      target,
+      skills_dir: skillsDir,
+      commands,
+      message: `已在 ${skillsDir} 生成 ${commands.filter((c) => c.status === 'installed').length} 个 / 命令（${PROMPTS.map((p) => '/' + p.name).join('、')}）。在 ${target} 对话框输入 / 即可看到。`,
+    };
+  }
+
+  // uninstall: only delete directories containing the generated marker
+  for (const p of PROMPTS) {
+    const cmdDir = path.join(skillsDir, p.name);
+    const skillFile = path.join(cmdDir, 'SKILL.md');
+    if (!fs.existsSync(skillFile)) {
+      commands.push({ name: p.name, path: skillFile, status: 'absent' });
+      continue;
+    }
+    const content = fs.readFileSync(skillFile, 'utf8');
+    if (!content.includes(GENERATED_MARKER)) {
+      commands.push({ name: p.name, path: skillFile, status: 'skipped_custom' });
+      continue;
+    }
+    fs.rmSync(cmdDir, { recursive: true, force: true });
+    commands.push({ name: p.name, path: skillFile, status: 'removed' });
+  }
+  return {
+    action,
+    target,
+    skills_dir: skillsDir,
+    commands,
+    message: `已从 ${skillsDir} 移除 ${commands.filter((c) => c.status === 'removed').length} 个由 Session Shuttle 生成的 / 命令。`,
   };
 }
