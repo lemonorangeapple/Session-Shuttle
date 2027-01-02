@@ -39,7 +39,7 @@
 
 不同 AI 编程 Agent 的插件 API、会话存储和数据库各不相同，但 **OpenCode、Claude Code、Codex、DeepSeek Harness（DSH / dsh-Go）** 都共同支持 **MCP** 标准。
 
-**Session Shuttle** 只做一件事：把你干到一半的 Agent session 状态打包成**已签名、端到端加密**的交接包，通过**局域网一次性二维码**或**零知识加密中转服务**递交给另一台设备。项目源码始终靠 Git 同步，不随交接包传输，真正做到**本地优先、明文不出设备、零依赖开箱即用**。
+**Session Shuttle** 将你干到一半的 Agent session 连同**整个工作区**一起压缩打包（纯 JS `.tar.gz` + `SHP1` 流式端到端加密，也可选 `git-bundle` 或仅传会话 `none`），通过**局域网一次性二维码**或**零知识加密中转服务**递交给另一台设备。接收端自动解压还原整个工作区，并将对话**直接写入目标 Agent 的原生 SQLite 或 DSH-Go `v4` 会话库**，真正做到**本地优先、明文不出设备、零依赖开箱即用**。
 
 ## 整体架构
 
@@ -48,19 +48,19 @@ flowchart LR
   subgraph Desktop["桌面端（Windows / macOS / Linux）"]
     DA["Agent<br/>OpenCode · Claude Code · Codex"]
     SM["Session Shuttle MCP<br/>src/server.mjs"]
-    CR["加密与签名<br/>X25519 · AES-256-GCM · Ed25519"]
+    CR["压缩 · 加密 · 签名<br/>tar.gz + SHP1 · X25519 · Ed25519"]
     DA <--> SM
     SM --> CR
   end
 
   subgraph Transport["加密传输（全程仅密文）"]
     QR["局域网一次性 HTTP + 二维码<br/>128-bit 令牌 · TTL 过期"]
-    RL["自托管零知识中转<br/>src/relay.mjs · 8 位取件码"]
+    RL["自托管零知识中转<br/>src/relay.mjs · 磁盘流式 /blob"]
   end
 
   subgraph Mobile["手机端 / 另一台设备"]
-    MM["Session Shuttle MCP<br/>验签 · 解密 · 路径映射"]
-    MA["Agent<br/>dsh-Go · Claude Code · Codex · OpenCode"]
+    MM["Session Shuttle MCP<br/>验签 · 解密 · 解压工作区"]
+    MA["原生直写<br/>DSH-Go v4 · OpenCode SQLite<br/>Codex state SQLite · Claude JSONL"]
     MM <--> MA
   end
 
@@ -100,7 +100,7 @@ flowchart LR
    - Codex：写入 ~/.codex/config.toml 的 [mcp_servers.session-shuttle]（command = "node", args = ["<绝对路径>"]）
    - DSH / dsh-Go：在 MCP 配置中添加 { "command": "node", "args": ["<绝对路径>"] }（如已安装 dsh-shuttle，请询问我 CLI 路径并填入 env.DSH_SHUTTLE_CLI）
 5. 修改现有配置前先保留原有其他 MCP 项，不要覆盖；绝不要读取或输出 ~/.shuttle/identity.json 中的私钥。
-6. 完成后告诉我修改了哪个配置文件，并提示我重载 MCP；无需手动核对公钥指纹，需要配对另一台设备时直接用 shuttle_pair 生成或接受配对码即可。
+6. 完成后告诉我修改了哪个配置文件，并提示我重载 MCP；重载后可直接使用 MCP Prompts 斜杠命令（`shuttle-workspaces` / `shuttle-push` / `shuttle-pull` / `shuttle-pair` / `shuttle-status`）。
 ```
 
 ## 快速上手
@@ -328,22 +328,28 @@ node session-shuttle/src/relay.mjs --port 8787 --host 0.0.0.0 --ttl 1800
    }
    ```
    - 自动匹配该工作区对应的最新会话（若工作区无会话则明确报错，绝不误发其他项目对话）。
-   - `include_project` 默认 `"archive"`（纯 JS 流式 `.tar.gz`，保留 `.git/`，排除 `node_modules/`、`dist/`、`.venv/`、`.gitignore` 与 `.env` 等敏感文件）；也可切为 `"git-bundle"`（保留完整 Git 历史与工作区改动）或 `"none"`（仅同步对话）。
+   - `include_project` 支持 4 种模式：
+     - `"archive"`（默认）：压缩整个工作区为 `.tar.gz`，保留 `.git/`，自动排除 `node_modules/`、`dist/`、`.venv/`、`.gitignore` 与 `.env` 等敏感文件。
+     - `"full"`：**全量压缩整个工作区**（保留构建产物和 `.gitignore` 忽略的文件；敏感文件仍受 `include_secrets` 安全门禁保护）。
+     - `"git-bundle"`：打包完整 Git 历史 + 未提交 diff + 未跟踪文件。
+     - `"none"`：仅同步会话，不传项目文件。
    - 伴生 `*.project.shuttle.bin` 采用 `SHP1` 二进制流式加密（AES-256-GCM + Ed25519 签名）。
    - `transport` 支持 `"lan"`（单个二维码同时下发会话和项目流）、`"relay"`（走中转站并返回 `code` + `workspace_code`）与 `"local"`。
 
-3. **接收端一键拉取、还原并导入对应 Agent**（`shuttle_sync_pull`）：
+3. **接收端一键拉取、解压并原生导入对应 Agent**（`shuttle_sync_pull`）：
    ```json
    {
      "url": "<扫码得到的 url>",
      "target_dir": "/home/dsh/my-repo",
-     "target_agent": "claude-code"
+     "target_agent": "dsh"
    }
    ```
-   自动完成：验签解密 → 解包整个项目到 `target_dir`（防路径穿越、非空默认不覆盖）→ **自动将原 `project_dir` 映射到 `target_dir`**（无需手工配置 `config.json`）→ 重写会话内 `cwd` 并直接导入目标 Agent：
-   - **同 Agent**：原生格式直接写回/导入（OpenCode 同步主+子会话并传 `--directory`）。
-   - **跨 Agent**：自动转换为 Claude Code JSONL / Codex rollout JSONL / OpenCode 导入 JSON（`mode: "converted_native"`，底层工具调用会扁平化为文本）。
-   - **无原生导入 / CLI 缺失（如 DSH 未配 `DSH_SHUTTLE_CLI`）**：自动写入持久化交接文档 `~/.shuttle/handoffs/...md` 与 `<target_dir>/.shuttle/handoff.md`（自动加入 `.git/info/exclude`，不污染 `git status`）。
+   自动完成：验签解密 → 解压整个工作区到 `target_dir`（防路径穿越、非空默认不覆盖）→ **自动将原 `project_dir` 映射到 `target_dir`** → **直接写入目标 Agent 原生存储**：
+   - **OpenCode**：直接事务写入 `opencode.db`（自动识别 V2 `session_v2`/`session_message`/`event_sequence` 或 V1 `session`/`message`/`part`），自动对齐 `project` 行、保留子会话树、冲突时重分配 ID，写入前自动备份。
+   - **DSH / dsh-Go**：检测到 `sessions.sqlite` 时直接写入 SQLite；默认直接写入合规多帧带校验和的 `session.v4.jsonl.zstd` + `session.lock` 并登记到 `storages/workspace.json`（含读回自校验、外部 `system` 转换、大体积 base64 瘦身、墓碑检查）。
+   - **Codex**：写入 `rollout-*.jsonl` 并同步更新 `state_*.sqlite` 的 `threads` 索引和 `session_index.jsonl`。
+   - **Claude Code**：写入 `~/.claude/projects/<encoded-cwd>/<id>.jsonl` 并提示 `claude --resume <id>`。
+   - 默认 `write_handoff: false`（不生成 `.shuttle/handoff.md`）；只有显式传入 `write_handoff: true` 才会额外生成交接文档。
 
 > 跨网络中转启动大文件磁盘流式存储：
 > ```bash
@@ -356,35 +362,50 @@ node session-shuttle/src/relay.mjs --port 8787 --host 0.0.0.0 --ttl 1800
 
 | 工具名 | 作用 | 关键参数 |
 |---|---|---|
-| `shuttle_workspaces` | 按工作区目录聚合本机各 Agent 的会话与 Git 状态 | `agent?`, `project_dir?`, `limit?` |
-| `shuttle_sync_push` | 工作区 + 会话一键同步发送（自动匹配会话并伴生 `SHP1` 项目加密流） | `project_dir`, `agent?`, `session_id?`, `transport?`, `include_project?`, `encrypt_to_contact?`, `relay_url?`, `passphrase?`, `note?` |
-| `shuttle_sync_pull` | 工作区 + 会话一键拉取、还原、自动路径绑定并导入目标 Agent | `target_dir`, `url?`, `code?`, `workspace_code?`, `relay_url?`, `bundle_path?`, `target_agent?`, `overwrite?`, `passphrase?`, `write_handoff?` |
-| `shuttle_pack` | 导出、归一化、压缩、签名并加密会话交接包（可选随包打包整个项目） | `agent`, `session_id?`, `session_file?`, `project_dir?`, `note?`, `encrypt_to_contact?`, `encrypt_to?`, `passphrase?`, `summarize_old?`, `include_project?`, `include_git?`, `exclude?`, `include_secrets?`, `respect_gitignore?` |
+| `shuttle_workspaces` | 按工作区目录完整聚合本机各 Agent 的会话与 Git 状态 | `agent?`, `project_dir?`, `db_path?`, `limit?` |
+| `shuttle_sync_push` | 工作区 + 会话一键同步发送（压缩整个工作区 + `SHP1` 加密流） | `project_dir`, `agent?`, `session_id?`, `db_path?`, `transport?`, `include_project?`, `encrypt_to_contact?`, `relay_url?`, `passphrase?`, `note?` |
+| `shuttle_sync_pull` | 工作区 + 会话一键拉取、解压并直接写入目标 Agent 原生存储 | `target_dir`, `db_path?`, `url?`, `code?`, `workspace_code?`, `relay_url?`, `bundle_path?`, `target_agent?`, `overwrite?`, `passphrase?`, `write_handoff?` |
+| `shuttle_pack` | 导出、归一化、压缩、签名并加密会话交接包（可选压缩整个工作区） | `agent`, `session_id?`, `session_file?`, `project_dir?`, `db_path?`, `note?`, `encrypt_to_contact?`, `encrypt_to?`, `passphrase?`, `summarize_old?`, `include_project?`, `include_git?`, `exclude?`, `include_secrets?`, `respect_gitignore?` |
 | `shuttle_serve` | 启动局域网一次性 HTTP 下载链接（含伴生项目流）并返回 ASCII / SVG 二维码 | `bundle_path`, `workspace_path?`, `port?`, `ttl_minutes?` |
-| `shuttle_receive` | 从一次性 URL 下载交接包（自动跟随下载项目流），验签、解密并导入/解包 | `url`, `workspace_url?`, `target_agent?`, `project_dir?`, `extract_dir?`, `overwrite?`, `apply?`, `apply_diff?`, `passphrase?`, `write_handoff?` |
-| `shuttle_unpack` | 解包本地交接包及伴生项目密文流（自动路径映射、Git 检查、安全解包） | `bundle_path`, `workspace_path?`, `target_agent?`, `project_dir?`, `extract_dir?`, `overwrite?`, `apply?`, `apply_diff?`, `passphrase?`, `write_handoff?` |
+| `shuttle_receive` | 从一次性 URL 下载交接包（自动跟随下载项目流），验签、解密并原生导入/解压 | `url`, `workspace_url?`, `target_agent?`, `project_dir?`, `extract_dir?`, `db_path?`, `overwrite?`, `apply?`, `apply_diff?`, `passphrase?`, `write_handoff?` |
+| `shuttle_unpack` | 解包本地交接包及伴生项目密文流（自动路径映射、Git 检查、安全解压） | `bundle_path`, `workspace_path?`, `target_agent?`, `project_dir?`, `extract_dir?`, `db_path?`, `overwrite?`, `apply?`, `apply_diff?`, `passphrase?`, `write_handoff?` |
 | `shuttle_context` | 返回归一化 Markdown 对话、留言、Git 状态、项目包摘要及验签结果 | `bundle_path`, `passphrase?` |
 | `shuttle_identity` | 查看本机公钥与指纹，或 `rotate: true` 轮换密钥并备份 | `rotate?` |
 | `shuttle_contacts` | 管理受信任设备联系人（`add` / `list` / `remove`） | `action`, `name?`, `public_key?`, `sign_public_key?` |
 | `shuttle_pair` | 用配对码快速建立信任，无需手动核对指纹（`create`/`accept` 离线 `SS1-...`；`host`/`join` 局域网双向配对） | `action`, `code?`, `name?`, `url?`, `pair_code?`, `ttl_minutes?` |
 | `shuttle_list` | 列出指定 Agent（默认 `all`）最近的本地 session（含工作区、标题与消息数） | `agent?`, `project_dir?`, `limit?` |
 | `shuttle_send_relay` | 上传加密信封（及伴生 `SHP1` 项目流）到中转服务（不可达时自动入离线队列） | `bundle_path`, `workspace_path?`, `relay_url`, `ttl_minutes?` |
-| `shuttle_fetch_relay` | 使用一次性取件码从中转服务取回会话（及可选项目流）并解包 | `code`, `workspace_code?`, `relay_url`, `target_agent?`, `project_dir?`, `extract_dir?`, `overwrite?`, `apply?`, `apply_diff?`, `passphrase?`, `write_handoff?` |
+| `shuttle_fetch_relay` | 使用一次性取件码从中转服务取回会话（及可选项目流）并解包 | `code`, `workspace_code?`, `relay_url`, `target_agent?`, `project_dir?`, `extract_dir?`, `db_path?`, `overwrite?`, `apply?`, `apply_diff?`, `passphrase?`, `write_handoff?` |
 | `shuttle_outbox` | 查看、重试或移除离线待发队列项 | `action?`, `id?` |
 | `shuttle_history` | 查询 `~/.shuttle/history.jsonl` 交接元数据 | `limit?`, `direction?`, `agent?` |
+
+## MCP 斜杠命令工作流
+
+`session-shuttle` MCP Server 内置了标准 **MCP Prompts**（`prompts/list` & `prompts/get`），接入 MCP 后无需额外安装 Skill 即可直接使用：
+
+| 斜杠命令（MCP Prompt） | 参数 | 工作流 |
+|---|---|---|
+| `shuttle-workspaces` | `agent?`, `project_dir?` | 完整扫描各 Agent 工作区与 Git 状态，表格展示并让用户选择 |
+| `shuttle-push` | `project_dir?`, `transport?`, `include_project?`, `contact?`, `relay_url?`, `note?` | 选工作区 → 检查联系人 → 压缩并加密推送（默认 `.tar.gz` + 二维码） |
+| `shuttle-pull` | `source?`, `target_dir?`, `target_agent?`, `relay_url?`, `workspace_code?` | 拉取验签解密 → 解压工作区 → 原生直写目标 Agent（SQLite / DSH-Go `v4`） |
+| `shuttle-pair` | `mode?`, `code?`, `name?` | 配对码一步建立双向信任（局域网 `host`/`join` 或离线 `SS1-...`） |
+| `shuttle-status` | — | 汇总本机指纹、联系人、离线队列与最近交接历史 |
+
+- **Claude Code**：接入 MCP 后直接输入 `/mcp__session-shuttle__shuttle-push` 等提示词命令。
+- **OpenCode / Codex / DSH / dsh-Go**：在支持 MCP Prompts 的客户端中直接选择对应 prompt 即可执行。
 
 ## Agent 兼容性
 
 | Agent | 导出方式 | 导入方式 | 冒烟测试 | 真机验证 |
 |---|---|---|---|---|
-| `opencode` | `opencode session export`（1.x 回退 `opencode export`）+ SQLite 子会话树 | `opencode session import`（主+子会话） | 已通过 | 待真机验证 |
-| `claude-code` | `~/.claude/projects/**/*.jsonl` | 写回 JSONL 并提示 `claude --resume <id>` | 已通过 | 待真机验证 |
-| `codex` | `~/.codex/sessions/**/*.jsonl` | 写回 JSONL 并提示 `codex resume <id>` | 已通过 | 待真机验证 |
-| `dsh` | `~/.dsh/sessions/**/*.jsonl` 或 `session_file` | `DSH_SHUTTLE_CLI` 或归一化 Markdown 兜底 | 已通过 | 待真机验证（含鸿蒙 dsh-Go） |
-| `antigravity` | `~/.gemini/antigravity/brain/**` 或 `session_file` | 归一化 Markdown 兜底 | 已通过 | 待真机验证 |
-| `gemini-cli` | `~/.gemini/tmp/**` 或 `session_file` | 归一化 Markdown 兜底 | 已通过 | 待真机验证 |
-| `qwen-code` | `~/.qwen/sessions/**` 或 `session_file` | 归一化 Markdown 兜底 | 已通过 | 待真机验证 |
-| `generic` | `session_file` | 归一化 Markdown 兜底 | 已通过 | — |
+| `opencode` | 直读 `opencode.db`（V2/V1 成对读取）+ 子会话树 / `opencode session export` | 直写 `opencode.db`（V2/V1 + `project` 对齐 + 子会话树 + 冲突重分配 ID） | 已通过 | 待真机验证 |
+| `claude-code` | `~/.claude/projects/**/*.jsonl`（排除 `subagents/` 顶层计数） | 写回 JSONL 并提示 `claude --resume <id>` | 已通过 | 待真机验证 |
+| `codex` | `~/.codex/sessions/**/*.jsonl` + `state_*.sqlite` + `session_index.jsonl` | 写回 rollout JSONL 并同步更新 `state_*.sqlite` `threads` 与 `session_index.jsonl` | 已通过 | 待真机验证 |
+| `dsh` | 直读 `session.v4.jsonl.zstd` / `sessions.sqlite` | 直写 `session.v4.jsonl.zstd`（分帧校验 + `workspace.json` 登记）或 `sessions.sqlite` | 已通过 | 待真机验证（含鸿蒙 dsh-Go） |
+| `antigravity` | `~/.gemini/antigravity/brain/**` 或 `session_file` | 按需交接文档（`write_handoff: true`） | 已通过 | 待真机验证 |
+| `gemini-cli` | `~/.gemini/tmp/**` 或 `session_file` | 按需交接文档（`write_handoff: true`） | 已通过 | 待真机验证 |
+| `qwen-code` | `~/.qwen/sessions/**` 或 `session_file` | 按需交接文档（`write_handoff: true`） | 已通过 | 待真机验证 |
+| `generic` | `session_file` | 按需交接文档（`write_handoff: true`） | 已通过 | — |
 
 ## 安全原则
 

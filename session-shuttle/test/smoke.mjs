@@ -106,6 +106,23 @@ async function testMcpStdioServer() {
 
   const initRes = await sendReq(1, 'initialize', { protocolVersion: '2024-11-05', capabilities: {}, clientInfo: { name: 'smoke', version: '0' } });
   assert.equal(initRes.result.serverInfo.name, 'session-shuttle-mcp');
+  assert.ok(initRes.result.capabilities.prompts, 'Server must advertise prompts capability');
+
+  const promptsRes = await sendReq(5, 'prompts/list', {});
+  const promptNames = promptsRes.result.prompts.map((p) => p.name);
+  for (const requiredPrompt of ['shuttle-workspaces', 'shuttle-push', 'shuttle-pull', 'shuttle-pair', 'shuttle-status']) {
+    assert.ok(promptNames.includes(requiredPrompt), `Missing MCP prompt: ${requiredPrompt}`);
+  }
+  const promptGetRes = await sendReq(6, 'prompts/get', {
+    name: 'shuttle-push',
+    arguments: { project_dir: '/repo/demo', include_project: 'full', contact: 'phone' },
+  });
+  assert.ok(promptGetRes.result.messages[0].content.text.includes('/repo/demo'));
+  assert.ok(promptGetRes.result.messages[0].content.text.includes('"full"'));
+  assert.ok(promptGetRes.result.messages[0].content.text.includes('phone'));
+
+  const badPromptRes = await sendReq(7, 'prompts/get', { name: 'nonexistent-prompt', arguments: {} });
+  assert.equal(badPromptRes.error.code, -32602);
 
   const listRes = await sendReq(2, 'tools/list', {});
   const names = listRes.result.tools.map((t) => t.name);
@@ -742,6 +759,28 @@ async function main() {
     apply: true,
   });
   assert.ok(fs.existsSync(path.join(extractSecDir, '.env')));
+
+  // 1b) full mode compresses entire workspace including dist/ and ignored.tmp while still blocking .env by default
+  const packedFull = await packSession({
+    agent: 'generic',
+    session_file: openCodeFile,
+    project_dir: wsProject,
+    include_project: 'full',
+    passphrase: 'ws-full-pass',
+  });
+  assert.equal(packedFull.workspace.mode, 'full');
+  assert.ok(packedFull.workspace.excluded_secrets.includes('.env'));
+  const extractFullDir = path.join(tmpRoot, 'extract-full');
+  await unpackBundleWithWorkspace({
+    bundle_path: packedFull.bundle_path,
+    target_agent: 'generic',
+    extract_dir: extractFullDir,
+    passphrase: 'ws-full-pass',
+    apply: true,
+  });
+  assert.ok(fs.existsSync(path.join(extractFullDir, 'dist', 'bundle.js')));
+  assert.ok(fs.existsSync(path.join(extractFullDir, 'ignored.tmp')));
+  assert.ok(!fs.existsSync(path.join(extractFullDir, '.env')));
 
   // Negative: Tar Slip traversal and absolute paths rejected
   const slipGz = buildTarGzBuffer([{ type: 'file', relPosix: '../evil.txt', buffer: Buffer.from('bad') }]);

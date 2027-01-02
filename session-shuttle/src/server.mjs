@@ -18,6 +18,7 @@ import {
   unpackBundleWithWorkspace,
 } from './core.mjs';
 import { getPublicIdentity, manageContacts } from './crypto.mjs';
+import { PROMPTS, getPrompt } from './prompts.mjs';
 
 const SERVER_INFO = {
   name: 'session-shuttle-mcp',
@@ -53,11 +54,11 @@ const TOOLS = [
         db_path: { type: 'string', description: '可选：显式指定源 SQLite 数据库路径' },
         note: { type: 'string', description: '可选：给接手方的留言' },
         transport: { type: 'string', enum: ['lan', 'relay', 'local'], description: '可选：传输方式（默认 lan 一次性二维码；可选 relay / local）' },
-        include_project: { type: 'string', enum: ['archive', 'git-bundle', 'none'], description: '可选：项目打包模式（默认 archive）' },
-        include_git: { type: 'boolean', description: '可选：archive 模式下是否保留 .git/（默认 true）' },
+        include_project: { type: 'string', enum: ['archive', 'full', 'git-bundle', 'none'], description: '可选：整个工作区压缩打包模式（默认 archive 压缩 .tar.gz 并排除缓存/敏感文件；full 全量压缩工作区含构建产物与被忽略文件；git-bundle 保留完整 Git 历史；none 仅传会话）' },
+        include_git: { type: 'boolean', description: '可选：archive/full 模式下是否保留 .git/（默认 true）' },
         exclude: { type: 'array', items: { type: 'string' }, description: '可选：额外忽略规则' },
         include_secrets: { type: 'boolean', description: '可选：是否包含敏感文件（默认 false；开启时必须加密）' },
-        respect_gitignore: { type: 'boolean', description: '可选：是否遵循根目录 .gitignore（默认 true）' },
+        respect_gitignore: { type: 'boolean', description: '可选：archive 模式下是否遵循根目录 .gitignore（默认 true；full 模式自动忽略此项）' },
         encrypt_to: { type: 'string', description: '可选：接收方 X25519 公钥' },
         encrypt_to_contact: { type: 'string', description: '可选：已配对联系人名称' },
         passphrase: { type: 'string', description: '可选：口令加密' },
@@ -96,7 +97,7 @@ const TOOLS = [
   },
   {
     name: 'shuttle_pack',
-    description: '打包指定 agent 的 session 为交接包并写入 ~/.shuttle/outbox/（支持公钥/联系人/口令端到端加密与 Ed25519 签名、>1MB 自动 gzip 压缩、可选随包打包整个项目为独立 SHP1 加密流）',
+    description: '打包指定 agent 的 session 为交接包并写入 ~/.shuttle/outbox/（支持公钥/联系人/口令端到端加密与 Ed25519 签名、>1MB 自动 gzip 压缩、可选随包将整个工作区压缩为独立 SHP1 加密流）',
     inputSchema: {
       type: 'object',
       properties: {
@@ -110,11 +111,11 @@ const TOOLS = [
         encrypt_to_contact: { type: 'string', description: '可选：本地联系人名称（优先从 contacts.json 解析公钥）' },
         passphrase: { type: 'string', description: '可选：口令加密模式' },
         summarize_old: { type: 'boolean', description: '可选：是否截断早期消息中的长 tool 输出' },
-        include_project: { type: 'string', enum: ['none', 'archive', 'git-bundle'], description: '可选：是否打包整个项目（默认 none；archive 通用 tar.gz，git-bundle 保留完整 Git 历史与工作区改动）' },
-        include_git: { type: 'boolean', description: '可选：archive 模式下是否保留 .git/ 目录（默认 true）' },
+        include_project: { type: 'string', enum: ['none', 'archive', 'full', 'git-bundle'], description: '可选：是否压缩打包整个工作区（默认 none；archive 压缩 .tar.gz 排除缓存；full 全量压缩工作区；git-bundle 保留完整 Git 历史与改动）' },
+        include_git: { type: 'boolean', description: '可选：archive/full 模式下是否保留 .git/ 目录（默认 true）' },
         exclude: { type: 'array', items: { type: 'string' }, description: '可选：额外的项目忽略 glob 模式' },
         include_secrets: { type: 'boolean', description: '可选：是否允许打包 .env/*.pem 等敏感文件（默认 false；开启时强制要求加密）' },
-        respect_gitignore: { type: 'boolean', description: '可选：archive 模式下是否遵循根目录 .gitignore（默认 true）' },
+        respect_gitignore: { type: 'boolean', description: '可选：archive 模式下是否遵循根目录 .gitignore（默认 true；full 模式自动忽略此项）' },
       },
       required: ['agent'],
     },
@@ -364,7 +365,7 @@ async function handleMessage(msg) {
     if (method === 'initialize') {
       sendResult(id, {
         protocolVersion: PROTOCOL_VERSION,
-        capabilities: { tools: {} },
+        capabilities: { tools: {}, prompts: {} },
         serverInfo: SERVER_INFO,
       });
       return;
@@ -372,6 +373,21 @@ async function handleMessage(msg) {
 
     if (method === 'ping') {
       sendResult(id, {});
+      return;
+    }
+
+    if (method === 'prompts/list') {
+      sendResult(id, { prompts: PROMPTS });
+      return;
+    }
+
+    if (method === 'prompts/get') {
+      try {
+        const result = getPrompt(params?.name, params?.arguments || {});
+        sendResult(id, result);
+      } catch (err) {
+        sendError(id, err?.code || -32602, err?.message ? String(err.message) : '无效的 prompt 参数');
+      }
       return;
     }
 

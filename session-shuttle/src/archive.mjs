@@ -428,6 +428,8 @@ export async function createProjectArchive({
   exclude = [],
   includeSecrets = false,
   respectGitignore = true,
+  useDefaultExcludes = true,
+  mode = 'archive',
 }) {
   const root = path.resolve(projectDir);
   if (!fs.existsSync(root) || !fs.statSync(root).isDirectory()) {
@@ -435,7 +437,7 @@ export async function createProjectArchive({
   }
 
   const patterns = [
-    ...DEFAULT_EXCLUDES,
+    ...(useDefaultExcludes ? DEFAULT_EXCLUDES : []),
     ...(respectGitignore ? loadGitignorePatterns(root) : []),
     ...(Array.isArray(exclude) ? exclude : []),
   ];
@@ -503,7 +505,7 @@ export async function createProjectArchive({
   const fileCount = entries.filter((e) => e.type === 'file').length;
   return {
     archive_path: outPath,
-    mode: 'archive',
+    mode,
     sha256,
     size_bytes,
     file_count: fileCount,

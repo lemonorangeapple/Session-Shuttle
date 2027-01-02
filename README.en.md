@@ -39,7 +39,7 @@
 
 Every AI coding agent has a different plugin API, session format, and local database — yet **OpenCode, Claude Code, Codex, and DeepSeek Harness (DSH / dsh-Go)** all speak **MCP**.
 
-**Session Shuttle** is a single, local-first, zero-dependency MCP server that packs your active session state into a signed, end-to-end encrypted bundle and hands it off to another device over **LAN QR code** or a **zero-knowledge relay server**. Project source code stays in Git — only the conversation, metadata, and optional uncommitted diff move inside the encrypted envelope.
+**Session Shuttle** is a single, local-first, zero-dependency MCP server that compresses your **entire workspace** (`.tar.gz` via pure-JS streaming + `SHP1` AES-256-GCM encryption, with `full`, `archive`, `git-bundle`, or session-only `none` modes) together with your active session, and transfers them over **LAN QR code** or a **zero-knowledge relay server**. On the receiving device, it extracts the workspace and **imports the conversation directly into the target agent's native store** (OpenCode V2/V1 SQLite, DSH-Go `v4` multi-frame zstd + `workspace.json`, Codex `rollout` + `state_*.sqlite`, or Claude Code JSONL).
 
 ## Architecture
 
@@ -48,19 +48,19 @@ flowchart LR
   subgraph Desktop["Desktop (Windows / macOS / Linux)"]
     DA["Agent<br/>OpenCode · Claude Code · Codex"]
     SM["Session Shuttle MCP<br/>src/server.mjs"]
-    CR["Crypto & Sign<br/>X25519 · AES-256-GCM · Ed25519"]
+    CR["Compress · Encrypt · Sign<br/>tar.gz + SHP1 · X25519 · Ed25519"]
     DA <--> SM
     SM --> CR
   end
 
   subgraph Transport["Encrypted Transport (Ciphertext Only)"]
     QR["One-Time LAN HTTP + QR<br/>128-bit token · TTL"]
-    RL["Self-Hosted Relay<br/>src/relay.mjs · 8-char code"]
+    RL["Self-Hosted Relay<br/>src/relay.mjs · streaming /blob"]
   end
 
   subgraph Mobile["Mobile / Secondary Device"]
-    MM["Session Shuttle MCP<br/>Verify · Decrypt · Path Map"]
-    MA["Agent<br/>dsh-Go · Claude Code · Codex · OpenCode"]
+    MM["Session Shuttle MCP<br/>Verify · Decrypt · Extract"]
+    MA["Direct Native Import<br/>DSH-Go v4 · OpenCode SQLite<br/>Codex state SQLite · Claude JSONL"]
     MM <--> MA
   end
 
@@ -73,14 +73,14 @@ flowchart LR
 | Capability | Description |
 |---|---|
 | **Zero Runtime Dependencies** | Built strictly on Node.js built-ins (`node:crypto`, `node:http`, `node:zlib`, `node:sqlite`). No `npm install` required. |
+| **Whole-Workspace Compression** | Compresses the entire workspace into `.tar.gz` + `SHP1` E2EE stream (`archive` excludes caches/secrets, `full` packs everything including build outputs & gitignored files, `git-bundle` preserves full Git history). |
+| **Direct Native Import** | Writes directly into OpenCode SQLite (V2/V1 + `project` table + child trees), DSH-Go native `v4` multi-frame checksummed `session.v4.jsonl.zstd` + `workspace.json`, DSH `sessions.sqlite`, and Codex `state_*.sqlite` `threads` index. |
+| **Complete Workspace Aggregation** | `shuttle_workspaces` scans all agents without early truncation (OpenCode V2/V1, DSH `v4` zstd/SQLite, Codex `state_*.sqlite` + `session_index.jsonl`, Claude Code with subagents counted separately). |
 | **End-to-End Encryption & Signing** | Ephemeral X25519 ECDH + HKDF-SHA256 + AES-256-GCM (or `scrypt` passphrase), signed with Ed25519 and verified against `~/.shuttle/contacts.json`. |
-| **LAN QR & Zero-Knowledge Relay** | Built-in ISO/IEC 18004 QR code generator (Unicode ASCII + SVG data URL) for one-time LAN transfers, plus a single-file relay server that rejects plaintext. |
+| **LAN QR & Zero-Knowledge Relay** | Built-in ISO/IEC 18004 QR code generator (Unicode ASCII + SVG data URL) for one-time LAN transfers, plus a disk-backed streaming relay server that rejects plaintext. |
 | **Offline Queue (No Daemon)** | If the relay is unreachable, encrypted bundles persist in `~/.shuttle/outbox/queue.json` and retry cleanly via `shuttle_outbox`. |
-| **Path Mapping** | Rewrites Windows (`C:\...`), JSON-escaped (`C:\\...`), and POSIX (`C:/...`) paths on unpack using `~/.shuttle/config.json`. |
-| **Git Consistency Check** | Detects `ok`, `behind`, `ahead`, `diverged`, and `dirty` states. Never modifies code automatically unless both `apply` and `apply_diff` are `true`. |
-| **OpenCode Sub-Agent Tree** | Probes OpenCode's SQLite DB (`node:sqlite`) to recursively pack child sessions, with graceful fallback if the schema changes. |
-| **Transparent Compression** | Automatically gzips payloads over 1 MB before encrypting; optional `summarize_old` trims long tool outputs in earlier turns. |
-| **Cross-Agent Normalization** | Native resume/import where supported, with a unified `### role` Markdown transcript fallback so handoffs never break. |
+| **Path Mapping & Git Check** | Rewrites Windows / JSON-escaped / POSIX paths automatically and checks `ok` / `behind` / `ahead` / `diverged` / `dirty` states. |
+| **Opt-in Handoff Markdown** | `.shuttle/handoff.md` is no longer generated by default (`write_handoff: false`); pass `write_handoff: true` only if you explicitly want one. |
 
 ## Let Your Agent Install It
 

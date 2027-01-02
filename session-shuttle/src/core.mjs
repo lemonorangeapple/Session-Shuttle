@@ -1185,8 +1185,8 @@ export async function packSession({
   if (!SUPPORTED_AGENTS.includes(agent)) {
     throw new Error(`不支持的 agent：${agent}（可选：${SUPPORTED_AGENTS.join(' / ')}）`);
   }
-  if (!['none', 'archive', 'git-bundle'].includes(include_project)) {
-    throw new Error(`不支持的 include_project 模式：${include_project}（可选：none / archive / git-bundle）`);
+  if (!['none', 'archive', 'full', 'git-bundle'].includes(include_project)) {
+    throw new Error(`不支持的 include_project 模式：${include_project}（可选：none / archive / full / git-bundle）`);
   }
 
   let resolvedEncryptTo = encrypt_to || null;
@@ -1249,7 +1249,9 @@ export async function packSession({
               includeGit: include_git,
               exclude,
               includeSecrets: include_secrets,
-              respectGitignore: respect_gitignore,
+              respectGitignore: include_project === 'full' ? false : respect_gitignore,
+              useDefaultExcludes: include_project !== 'full',
+              mode: include_project === 'full' ? 'full' : 'archive',
             });
 
       const blobPath = path.join(outboxDir, `${baseName}.project.shuttle.bin`);
